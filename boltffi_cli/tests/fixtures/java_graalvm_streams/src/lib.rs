@@ -11,10 +11,19 @@ pub struct StreamMessage {
     pub values: Vec<i32>,
 }
 
+#[repr(C)]
+#[data]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
 #[export]
 pub struct EventBus {
     ints: StreamProducer<i32>,
     messages: StreamProducer<StreamMessage>,
+    points: StreamProducer<StreamPoint>,
 }
 
 impl Default for EventBus {
@@ -29,6 +38,7 @@ impl EventBus {
         Self {
             ints: StreamProducer::new(256),
             messages: StreamProducer::new(64),
+            points: StreamProducer::new(64),
         }
     }
 
@@ -40,8 +50,17 @@ impl EventBus {
         self.messages.push(message);
     }
 
+    pub fn emit_point(&self, point: StreamPoint) {
+        self.points.push(point);
+    }
+
     #[ffi_stream(item = i32)]
     pub fn values(&self) -> Arc<EventSubscription<i32>> {
+        self.ints.subscribe()
+    }
+
+    #[ffi_stream(item = i32, mode = "callback")]
+    pub fn values_callback(&self) -> Arc<EventSubscription<i32>> {
         self.ints.subscribe()
     }
 
@@ -53,5 +72,10 @@ impl EventBus {
     #[ffi_stream(item = StreamMessage)]
     pub fn messages(&self) -> Arc<EventSubscription<StreamMessage>> {
         self.messages.subscribe()
+    }
+
+    #[ffi_stream(item = StreamPoint)]
+    pub fn points(&self) -> Arc<EventSubscription<StreamPoint>> {
+        self.points.subscribe()
     }
 }
