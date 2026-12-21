@@ -1,9 +1,9 @@
 use crate::{
-    bridge::jni::{
-        CallbackCompletionInvoker, CallbackCompletionPayloadValue,
-        CallbackMethod as JniCallbackMethod, JniBridgeContract,
-    },
     core::{Error, Result},
+    target::java::bridge::{
+        CallbackCompletionInvoker, CallbackCompletionPayloadValue,
+        CallbackMethod as JniCallbackMethod, JavaBridge,
+    },
     target::java::{
         JavaVersion,
         syntax::{ArgumentList, Expression, Identifier, Statement, TypeIdentifier, TypeName},
@@ -22,7 +22,7 @@ pub struct Completion {
 impl Completion {
     pub fn from_method(
         method: &JniCallbackMethod,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         version: JavaVersion,
     ) -> Result<Self> {
         let completions = method.completions();

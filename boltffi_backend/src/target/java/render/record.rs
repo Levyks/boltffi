@@ -5,8 +5,8 @@ use boltffi_binding::{
 };
 
 use crate::{
-    bridge::jni::JniBridgeContract,
     core::{Emitted, RenderContext, Result},
+    target::java::bridge::JavaBridge,
     target::java::{
         JavaFile, JavaHost, JavaPackage, JavaVersion,
         admission::RecordShape,
@@ -88,7 +88,7 @@ pub struct Field {
 impl Record {
     pub fn from_declaration(
         declaration: &RecordDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         version: JavaVersion,
         context: &RenderContext<Native>,
@@ -298,7 +298,7 @@ impl Record {
 
     fn from_direct(
         record: &DirectRecordDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         version: JavaVersion,
         context: &RenderContext<Native>,
@@ -352,7 +352,7 @@ impl Record {
 
     fn from_encoded(
         record: &EncodedRecordDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         version: JavaVersion,
         context: &RenderContext<Native>,

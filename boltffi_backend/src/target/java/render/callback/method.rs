@@ -94,7 +94,7 @@ impl Method {
     pub fn from_declaration(
         source: &MethodDecl<Native, VTableSlot>,
         method: &JniCallbackMethod,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         version: JavaVersion,
         context: &RenderContext<Native>,
     ) -> Result<Self> {

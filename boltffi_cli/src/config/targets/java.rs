@@ -15,6 +15,8 @@ pub struct JavaConfig {
     pub jvm: JavaJvmConfig,
     #[serde(default)]
     pub android: JavaAndroidConfig,
+    #[serde(default)]
+    pub graalvm: JavaGraalvmConfig,
     /// Cargo arguments for every cargo invocation that builds this target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cargo_args: Vec<String>,
@@ -65,8 +67,31 @@ impl Default for JavaAndroidConfig {
     }
 }
 
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct JavaGraalvmConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_java_graalvm_output")]
+    pub output: PathBuf,
+    pub host_targets: Option<Vec<JavaHostTarget>>,
+}
+
+impl Default for JavaGraalvmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            output: default_java_graalvm_output(),
+            host_targets: None,
+        }
+    }
+}
+
 fn default_java_jvm_output() -> PathBuf {
     PathBuf::from("dist/java")
+}
+
+fn default_java_graalvm_output() -> PathBuf {
+    PathBuf::from("dist/java/graalvm")
 }
 
 fn default_java_android_output() -> PathBuf {

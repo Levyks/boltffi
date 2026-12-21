@@ -2,8 +2,8 @@ use askama::Template as AskamaTemplate;
 use boltffi_binding::{CStyleEnumDecl, ConstantDecl, ConstantOwner, ConstantValueDecl, Native};
 
 use crate::{
-    bridge::jni::JniBridgeContract,
     core::{Emitted, Error, RenderContext, Result},
+    target::java::bridge::JavaBridge,
     target::java::{
         JavaHost, JavaVersion,
         name_style::Name,
@@ -41,7 +41,7 @@ pub(super) struct AssociatedConstants(Vec<Constant>);
 impl Constant {
     pub fn from_declaration(
         declaration: &ConstantDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         version: JavaVersion,
         context: &RenderContext<Native>,
@@ -110,7 +110,7 @@ impl Constant {
     fn from_c_style_enum(
         declaration: &ConstantDecl<Native>,
         enumeration: &CStyleEnumDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         version: JavaVersion,
         context: &RenderContext<Native>,
@@ -204,7 +204,7 @@ impl Constant {
 impl AssociatedConstants {
     pub(super) fn from_c_style_enum(
         enumeration: &CStyleEnumDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         version: JavaVersion,
         context: &RenderContext<Native>,
@@ -227,7 +227,7 @@ impl AssociatedConstants {
 
     pub(super) fn from_owner(
         owner: ConstantOwner,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         version: JavaVersion,
         context: &RenderContext<Native>,

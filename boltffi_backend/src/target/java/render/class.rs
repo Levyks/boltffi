@@ -6,8 +6,8 @@ use boltffi_binding::{
 };
 
 use crate::{
-    bridge::jni::JniBridgeContract,
     core::{AuxChunk, Emitted, Error, RenderContext, Result},
+    target::java::bridge::JavaBridge,
     target::java::{
         JavaFile, JavaHost, JavaPackage, JavaVersion,
         admission::ClassShape,
@@ -65,7 +65,7 @@ pub struct ClassHandle {
 impl Class {
     pub fn from_declaration(
         declaration: &ClassDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         version: JavaVersion,
         context: &RenderContext<Native>,

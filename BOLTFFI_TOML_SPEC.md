@@ -388,6 +388,19 @@ Debug information for desktop JNI libraries collected by `boltffi pack java`.
 - `bundle` (`unstripped`): Bundle kind for the archived payloads.
   - Default: `unstripped`
 
+### `[targets.java.graalvm]` (optional, experimental)
+
+GraalVM Native Image static-link variant for Java. Opt in with `experimental = ["java.graalvm"]` or pass `--experimental` to `boltffi generate java`. It emits the same public Java API as the JVM target plus a private static `Native` implementation, a private `StaticCalls` class using `@CLibrary(requireStatic = true)` / `@CFunction`, the generated C ABI header and thin C forwarding shims.
+
+- `enabled` (bool): Whether the GraalVM static Java variant is active.
+  - Default: `false`
+- `output` (path): Output directory for generated Java sources, `graalvm/boltffi.h`, and `graalvm/boltffi_graalvm.c`.
+  - Default: `dist/java/graalvm`
+  - Must differ from enabled `targets.java.jvm.output` and `targets.java.android.output`.
+- `host_targets` (array of strings, optional): Desired host targets, using the same values as `targets.java.jvm.host_targets`.
+  - Default: `["current"]`
+- Generated `@CLibrary` archive name is the package crate artifact name; currently the experimental slice supports synchronous free functions with direct primitive crossings only. Unsupported declarations fail generation with the Rust symbol, Java signature and reason.
+
 ### `[targets.java.android]` (optional)
 
 Android target configuration for Java (not Kotlin).

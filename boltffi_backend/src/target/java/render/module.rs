@@ -7,11 +7,11 @@ use askama::Template as AskamaTemplate;
 use boltffi_binding::{DeclarationRef, Native, Walk};
 
 use crate::{
-    bridge::jni::{JniBridgeContract, JvmClassPath},
     core::{
-        AuxChunk, Diagnostic, FilePath, GeneratedFile, GeneratedOutput, HelperId, ImportDirective,
-        RenderContext, RenderedDeclaration, Result, TextChunk,
+        AuxChunk, Diagnostic, Error, FilePath, GeneratedFile, GeneratedOutput, HelperId,
+        ImportDirective, RenderContext, RenderedDeclaration, Result, TextChunk,
     },
+    target::java::bridge::{JavaBridge, JvmClassPath},
     target::java::{JavaFile, JavaHost, JavaPackage, runtime::Loader, syntax::TypeIdentifier},
 };
 
@@ -31,14 +31,30 @@ struct ModuleTemplate<'module> {
     declarations: Vec<MemberSource>,
 }
 
+#[derive(AskamaTemplate)]
+#[template(path = "target/java/module_graalvm.java", escape = "none")]
+struct GraalVmModuleTemplate<'module> {
+    package: &'module JavaPackage,
+    file: &'module JavaFile,
+    native_owner: &'module TypeIdentifier,
+    imports: Vec<MemberSource>,
+    native_methods: Vec<MemberSource>,
+    static_calls: Vec<MemberSource>,
+    static_library: crate::target::java::syntax::StringLiteral,
+    helpers: Vec<MemberSource>,
+    async_api: Option<super::async_api::AsyncApi>,
+    declarations: Vec<MemberSource>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct MemberSource(TextChunk);
 
 pub struct Module<'host, 'bridge, 'decl> {
     host: &'host JavaHost,
-    bridge: &'bridge JniBridgeContract,
+    bridge: &'bridge dyn JavaBridge,
     context: &'decl RenderContext<'decl, Native>,
     declarations: Vec<RenderedDeclaration<'decl, Native>>,
+    graalvm_library: Option<String>,
 }
 
 #[derive(Default)]
@@ -54,7 +70,7 @@ struct ModuleChunks {
 impl<'host, 'bridge, 'decl> Module<'host, 'bridge, 'decl> {
     pub fn new(
         host: &'host JavaHost,
-        bridge: &'bridge JniBridgeContract,
+        bridge: &'bridge dyn JavaBridge,
         context: &'decl RenderContext<'decl, Native>,
         declarations: Vec<RenderedDeclaration<'decl, Native>>,
     ) -> Self {
@@ -63,10 +79,30 @@ impl<'host, 'bridge, 'decl> Module<'host, 'bridge, 'decl> {
             bridge,
             context,
             declarations,
+            graalvm_library: None,
+        }
+    }
+
+    pub fn new_graalvm(
+        host: &'host JavaHost,
+        bridge: &'bridge dyn JavaBridge,
+        context: &'decl RenderContext<'decl, Native>,
+        declarations: Vec<RenderedDeclaration<'decl, Native>>,
+        library: impl Into<String>,
+    ) -> Self {
+        Self {
+            host,
+            bridge,
+            context,
+            declarations,
+            graalvm_library: Some(library.into()),
         }
     }
 
     pub fn render(self) -> Result<GeneratedOutput> {
+        if let Some(library) = self.graalvm_library.clone() {
+            return self.render_graalvm(&library);
+        }
         let host = self.host;
         let native_owner = host.native_owner();
         let runtime_owner = host.runtime_owner();
@@ -131,6 +167,87 @@ impl<'host, 'bridge, 'decl> Module<'host, 'bridge, 'decl> {
             ResultClass::append(&mut files, host.package(), host.java_version())?;
         }
 
+        Ok(GeneratedOutput::new(files, chunks.diagnostics))
+    }
+
+    fn render_graalvm(self, library: &str) -> Result<GeneratedOutput> {
+        let host = self.host;
+        let native_owner = host.native_owner();
+        self.validate_bridge_owner(&native_owner)?;
+        let closures = Closures::from_declarations(
+            &self.declarations,
+            self.bridge,
+            host.java_version(),
+            self.context,
+        )?;
+        let uses_result = self
+            .declarations
+            .iter()
+            .any(|declaration| declaration.declaration().uses_result_codec());
+        let async_api = super::async_api::AsyncApi::new(host, self.context.bindings())?;
+        let mut native_methods = Vec::new();
+        let mut static_calls = Vec::new();
+        for declaration in &self.declarations {
+            let DeclarationRef::Function(function) = declaration.declaration() else {
+                continue;
+            };
+            let Some(method) = self.bridge.source_method(function.symbol().id()) else {
+                continue;
+            };
+            let plan =
+                crate::bridge::graalvm_static::plan_scalar_method(method).map_err(|reason| {
+                    Error::UnsupportedTarget {
+                        target: "java-graalvm",
+                        shape: reason,
+                    }
+                })?;
+            let shim_name = plan.shim_name().as_str();
+            let native_method = super::native::Method::from_contract(method, host.java_version())?;
+            native_methods.push(MemberSource::rendered(
+                native_method.render_static_native_method(shim_name)?,
+            ));
+            static_calls.push(MemberSource::rendered(
+                native_method.render_static_call_declaration(shim_name)?,
+            ));
+        }
+        let (mut chunks, mut declaration_files) = ModuleChunks::from_declarations(
+            self.declarations,
+            host.package(),
+            host.java_version(),
+        )?;
+        closures
+            .render(host.package(), host.java_version())?
+            .into_iter()
+            .try_for_each(|(file, emitted)| {
+                let (primary, aux, diagnostics) = emitted.into_parts();
+                declaration_files.push(GeneratedFile::new(
+                    FilePath::new(file.path(host.package()))?,
+                    primary.as_str(),
+                ));
+                chunks.diagnostics.extend(diagnostics);
+                aux.into_iter().try_for_each(|aux| chunks.push_aux(aux))
+            })?;
+        let contents = GraalVmModuleTemplate {
+            package: host.package(),
+            file: host.file(),
+            native_owner: &native_owner,
+            imports: chunks.imports(),
+            native_methods,
+            static_calls,
+            static_library: crate::target::java::syntax::StringLiteral::new(library),
+            helpers: chunks.helpers(),
+            async_api,
+            declarations: chunks.primary(),
+        }
+        .render()?;
+        let mut files = vec![GeneratedFile::new(
+            FilePath::new(host.file().path(host.package()))?,
+            contents,
+        )];
+        files.append(&mut declaration_files);
+        if uses_result {
+            ResultClass::append(&mut files, host.package(), host.java_version())?;
+        }
         Ok(GeneratedOutput::new(files, chunks.diagnostics))
     }
 

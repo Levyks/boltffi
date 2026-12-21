@@ -35,7 +35,7 @@ impl HandleMethod {
     pub fn from_declaration(
         source: &MethodDecl<Native, VTableSlot>,
         method: &JniCallbackHandleMethod,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         version: JavaVersion,
         context: &RenderContext<Native>,
     ) -> Result<Self> {

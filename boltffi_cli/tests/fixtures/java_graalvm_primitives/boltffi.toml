@@ -1,0 +1,13 @@
+experimental = ["java.graalvm"]
+
+[package]
+name = "java_graalvm_primitives_fixture"
+
+[targets.java]
+package = "com.example.primitives"
+module_name = "Primitives"
+
+[targets.java.graalvm]
+enabled = true
+output = "generated/java"
+host_targets = ["current"]

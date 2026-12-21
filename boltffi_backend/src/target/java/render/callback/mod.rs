@@ -14,12 +14,12 @@ use boltffi_binding::{
 };
 
 use crate::{
-    bridge::jni::{
+    core::{Emitted, RenderContext, Result},
+    target::java::bridge::{
         CallbackCompletionPayloadValue, CallbackHandleCompletion,
         CallbackHandleMethod as JniCallbackHandleMethod, CallbackMethod as JniCallbackMethod,
-        ClosureRegistration, JniBridgeContract,
+        ClosureRegistration, JavaBridge,
     },
-    core::{Emitted, RenderContext, Result},
     target::java::{
         JavaFile, JavaHost, JavaPackage, JavaVersion,
         admission::CallbackShape,
@@ -64,7 +64,7 @@ pub struct Callback {
 impl Callback {
     pub fn from_declaration(
         declaration: &CallbackDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         version: JavaVersion,
         context: &RenderContext<Native>,
     ) -> Result<Self> {

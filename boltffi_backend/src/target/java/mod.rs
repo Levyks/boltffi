@@ -1,7 +1,9 @@
 //! Java target rendered through the shared JNI bridge.
 
 mod admission;
+mod bridge;
 mod codec;
+mod graalvm;
 mod name_style;
 mod primitive;
 mod render;
@@ -30,6 +32,8 @@ use crate::{
 };
 
 pub use crate::target::jvm::DesktopLoader as JavaDesktopLoader;
+use bridge::JavaBridge;
+pub use graalvm::GraalVmJavaHost;
 pub use name_style::{JavaFile, JavaPackage};
 use render::{Call, Callback, Class, Constant, Enumeration, ErasedSignature, Module, Record};
 use syntax::{Syntax, TypeIdentifier};
@@ -46,6 +50,8 @@ pub struct JavaHost {
     jni_source: PathBuf,
     native_libraries: NativeLibraries,
     java_version: JavaVersion,
+    graalvm_library: Option<String>,
+    graalvm_source: PathBuf,
 }
 
 impl JavaHost {
@@ -83,6 +89,8 @@ impl JavaHost {
             jni_source: PathBuf::from("jni/jni_glue.c"),
             native_libraries: NativeLibraries::boltffi()?,
             java_version: version,
+            graalvm_library: None,
+            graalvm_source: PathBuf::from("graalvm/boltffi_graalvm.c"),
         })
     }
 
@@ -133,6 +141,29 @@ impl JavaHost {
         self.validate_version(version)?;
         self.java_version = version;
         Ok(self)
+    }
+
+    pub(crate) fn into_graalvm_static(mut self, library: impl Into<String>) -> Result<Self> {
+        let library = library.into();
+        if library.is_empty()
+            || library
+                .chars()
+                .any(|character| character.is_control() || matches!(character, '"' | '\\'))
+        {
+            return Err(Self::unsupported("invalid GraalVM static library name"));
+        }
+        self.graalvm_library = Some(library);
+        self.c_header = PathBuf::from("graalvm/boltffi.h");
+        self.graalvm_source = PathBuf::from("graalvm/boltffi_graalvm.c");
+        Ok(self)
+    }
+
+    pub(crate) fn graalvm_source(&self) -> &PathBuf {
+        &self.graalvm_source
+    }
+
+    pub(crate) fn c_header_path(&self) -> &PathBuf {
+        &self.c_header
     }
 
     fn target(&self) -> Result<Target<Self, BridgeLayer<CBridge, JniBridge>>> {
@@ -233,7 +264,7 @@ impl JavaHost {
     fn function_plan(
         &self,
         declaration: &FunctionDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         context: &RenderContext<Native>,
     ) -> Result<Call> {
         Call::from_function(
@@ -248,7 +279,7 @@ impl JavaHost {
     fn record_plan(
         &self,
         declaration: &RecordDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         context: &RenderContext<Native>,
     ) -> Result<Record> {
         Record::from_declaration(
@@ -263,7 +294,7 @@ impl JavaHost {
     fn enum_plan(
         &self,
         declaration: &EnumDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         context: &RenderContext<Native>,
     ) -> Result<Enumeration> {
         Enumeration::from_declaration(
@@ -279,7 +310,7 @@ impl JavaHost {
     fn class_plan(
         &self,
         declaration: &ClassDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         context: &RenderContext<Native>,
     ) -> Result<Class> {
         Class::from_declaration(
@@ -294,16 +325,16 @@ impl JavaHost {
     fn callback_plan(
         &self,
         declaration: &CallbackDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         context: &RenderContext<Native>,
     ) -> Result<Callback> {
         Callback::from_declaration(declaration, bridge, self.java_version, context)
     }
 
-    fn validate_signatures(
+    pub(crate) fn validate_signatures(
         &self,
         bindings: &Bindings<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         context: &RenderContext<Native>,
     ) -> Result<()> {
         let functions = bindings
@@ -357,7 +388,7 @@ impl JavaHost {
         })
     }
 
-    fn capabilities(&self) -> HostCapabilities {
+    pub(crate) fn capabilities(&self) -> HostCapabilities {
         HostCapabilities::new()
             .stable(BindingCapability::Functions)
             .stable(BindingCapability::Records)
@@ -367,6 +398,102 @@ impl JavaHost {
             .stable(BindingCapability::Streams)
             .stable(BindingCapability::CustomTypes)
             .stable(BindingCapability::Constants)
+    }
+}
+
+impl JavaHost {
+    pub(crate) fn render_record(
+        &self,
+        declaration: &RecordDecl<Native>,
+        bridge: &dyn JavaBridge,
+        context: &RenderContext<Native>,
+    ) -> Result<Emitted> {
+        self.record_plan(declaration, bridge, context)?.render(
+            self.package(),
+            render::async_api::AsyncNamespace::for_owner(
+                self,
+                context.bindings(),
+                DeclarationRef::Record(declaration),
+            )?
+            .as_ref(),
+        )
+    }
+
+    pub(crate) fn render_enumeration(
+        &self,
+        declaration: &EnumDecl<Native>,
+        bridge: &dyn JavaBridge,
+        context: &RenderContext<Native>,
+    ) -> Result<Emitted> {
+        self.enum_plan(declaration, bridge, context)?.render(
+            self.package(),
+            render::async_api::AsyncNamespace::for_owner(
+                self,
+                context.bindings(),
+                DeclarationRef::Enum(declaration),
+            )?
+            .as_ref(),
+        )
+    }
+
+    pub(crate) fn render_function(
+        &self,
+        declaration: &FunctionDecl<Native>,
+        bridge: &dyn JavaBridge,
+        context: &RenderContext<Native>,
+    ) -> Result<Emitted> {
+        self.function_plan(declaration, bridge, context)?.render()
+    }
+
+    pub(crate) fn render_class(
+        &self,
+        declaration: &ClassDecl<Native>,
+        bridge: &dyn JavaBridge,
+        context: &RenderContext<Native>,
+    ) -> Result<Emitted> {
+        self.class_plan(declaration, bridge, context)?.render(
+            self.package(),
+            render::async_api::AsyncNamespace::for_owner(
+                self,
+                context.bindings(),
+                DeclarationRef::Class(declaration),
+            )?
+            .as_ref(),
+        )
+    }
+
+    pub(crate) fn render_callback(
+        &self,
+        declaration: &CallbackDecl<Native>,
+        bridge: &dyn JavaBridge,
+        context: &RenderContext<Native>,
+    ) -> Result<Emitted> {
+        self.callback_plan(declaration, bridge, context)?
+            .render(self.package())
+    }
+
+    pub(crate) fn render_stream(&self, declaration: &StreamDecl<Native>) -> Result<Emitted> {
+        admission::StreamShape::classify(declaration).require_supported()?;
+        Ok(Emitted::primary(""))
+    }
+
+    pub(crate) fn render_constant(
+        &self,
+        declaration: &ConstantDecl<Native>,
+        bridge: &dyn JavaBridge,
+        context: &RenderContext<Native>,
+    ) -> Result<Emitted> {
+        if declaration.owner().is_some() {
+            return Ok(Emitted::primary(""));
+        }
+        Constant::from_declaration(
+            declaration,
+            bridge,
+            &self.native_owner(),
+            self.java_version,
+            context,
+        )?
+        .render()
     }
 }
 
@@ -403,15 +530,7 @@ impl host::HostBackend for JavaHost {
         bridge: &Self::Bridge,
         context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        self.record_plan(declaration, bridge, context)?.render(
-            self.package(),
-            render::async_api::AsyncNamespace::for_owner(
-                self,
-                context.bindings(),
-                DeclarationRef::Record(declaration),
-            )?
-            .as_ref(),
-        )
+        self.render_record(declaration, bridge, context)
     }
 
     fn enumeration(
@@ -420,15 +539,7 @@ impl host::HostBackend for JavaHost {
         bridge: &Self::Bridge,
         context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        self.enum_plan(declaration, bridge, context)?.render(
-            self.package(),
-            render::async_api::AsyncNamespace::for_owner(
-                self,
-                context.bindings(),
-                DeclarationRef::Enum(declaration),
-            )?
-            .as_ref(),
-        )
+        self.render_enumeration(declaration, bridge, context)
     }
 
     fn function(
@@ -437,7 +548,7 @@ impl host::HostBackend for JavaHost {
         bridge: &Self::Bridge,
         context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        self.function_plan(declaration, bridge, context)?.render()
+        self.render_function(declaration, bridge, context)
     }
 
     fn class(
@@ -446,15 +557,7 @@ impl host::HostBackend for JavaHost {
         bridge: &Self::Bridge,
         context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        self.class_plan(declaration, bridge, context)?.render(
-            self.package(),
-            render::async_api::AsyncNamespace::for_owner(
-                self,
-                context.bindings(),
-                DeclarationRef::Class(declaration),
-            )?
-            .as_ref(),
-        )
+        self.render_class(declaration, bridge, context)
     }
 
     fn callback(
@@ -463,8 +566,7 @@ impl host::HostBackend for JavaHost {
         bridge: &Self::Bridge,
         context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        self.callback_plan(declaration, bridge, context)?
-            .render(self.package())
+        self.render_callback(declaration, bridge, context)
     }
 
     fn stream(
@@ -473,8 +575,7 @@ impl host::HostBackend for JavaHost {
         _: &Self::Bridge,
         _: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        admission::StreamShape::classify(declaration).require_supported()?;
-        Ok(Emitted::primary(""))
+        self.render_stream(declaration)
     }
 
     fn constant(
@@ -483,17 +584,7 @@ impl host::HostBackend for JavaHost {
         bridge: &Self::Bridge,
         context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        if declaration.owner().is_some() {
-            return Ok(Emitted::primary(""));
-        }
-        Constant::from_declaration(
-            declaration,
-            bridge,
-            &self.native_owner(),
-            self.java_version,
-            context,
-        )?
-        .render()
+        self.render_constant(declaration, bridge, context)
     }
 
     fn custom_type(

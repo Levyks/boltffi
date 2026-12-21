@@ -5,8 +5,8 @@ use boltffi_binding::{
 };
 
 use crate::{
-    bridge::jni::JniBridgeContract,
     core::{Emitted, RenderContext, Result},
+    target::java::bridge::JavaBridge,
     target::java::{
         JavaFile, JavaHost, JavaPackage, JavaVersion,
         admission::EnumShape,
@@ -102,7 +102,7 @@ pub struct DataVariant {
 impl Enumeration {
     pub fn from_declaration(
         declaration: &EnumDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         package: &JavaPackage,
         version: JavaVersion,
@@ -286,7 +286,7 @@ impl CStyle {
 
     fn from_declaration(
         enumeration: &CStyleEnumDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         package: &JavaPackage,
         version: JavaVersion,
@@ -387,7 +387,7 @@ impl Data {
 
     fn from_declaration(
         enumeration: &DataEnumDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         package: &JavaPackage,
         version: JavaVersion,

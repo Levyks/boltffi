@@ -4,8 +4,8 @@ use askama::Template as AskamaTemplate;
 use boltffi_binding::{Closure as IrClosure, DeclarationRef, HandlePresence, Native, Signature};
 
 use crate::{
-    bridge::jni::{ClosureRegistration, JniBridgeContract},
     core::{Emitted, Error, RenderContext, RenderedDeclaration, Result},
+    target::java::bridge::{ClosureRegistration, JavaBridge},
     target::java::{
         JavaFile, JavaHost, JavaPackage, JavaVersion,
         codec::Runtime,
@@ -103,7 +103,7 @@ impl Closure {
 impl ClosureHandle {
     pub fn new(
         closure: &IrClosure<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         version: JavaVersion,
     ) -> Result<Self> {
         let registration = bridge
@@ -154,7 +154,7 @@ impl ClosureHandle {
 impl Closures {
     pub fn from_declarations(
         declarations: &[RenderedDeclaration<'_, Native>],
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         version: JavaVersion,
         context: &RenderContext<Native>,
     ) -> Result<Self> {

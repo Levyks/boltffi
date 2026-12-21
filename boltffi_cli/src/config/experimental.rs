@@ -12,6 +12,10 @@ impl Experimental {
             target: Target::TypeScript,
             name: "async_streams",
         },
+        Experimental::Feature {
+            target: Target::Java,
+            name: "graalvm",
+        },
         Experimental::WholeTarget(Target::Dart),
         Experimental::WholeTarget(Target::DartWeb),
         Experimental::WholeTarget(Target::KotlinMultiplatform),

@@ -4,8 +4,8 @@ use boltffi_binding::{
 };
 
 use crate::{
-    bridge::jni::JniBridgeContract,
     core::{AuxChunk, RenderContext, Result},
+    target::java::bridge::JavaBridge,
     target::java::{
         JavaHost, JavaVersion,
         codec::{Reader, Runtime},
@@ -66,7 +66,7 @@ struct StreamItemRenderer<'context> {
 impl Stream {
     pub fn for_class(
         owner: ClassId,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         version: JavaVersion,
         context: &RenderContext<Native>,
@@ -85,7 +85,7 @@ impl Stream {
 
     pub fn from_declaration(
         declaration: &StreamDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         version: JavaVersion,
         context: &RenderContext<Native>,

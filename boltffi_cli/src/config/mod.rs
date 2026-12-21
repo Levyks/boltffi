@@ -212,6 +212,32 @@ impl Config {
             ));
         }
 
+        if self.is_java_graalvm_enabled()
+            && let Some(host_targets) = self.targets.java.graalvm.host_targets.as_ref()
+            && host_targets.is_empty()
+        {
+            return Err(ConfigError::Validation(
+                "targets.java.graalvm.host_targets must be non-empty when provided".to_string(),
+            ));
+        }
+
+        if self.is_java_graalvm_enabled() {
+            if self.is_java_jvm_enabled() && self.java_graalvm_output() == self.java_jvm_output() {
+                return Err(ConfigError::Validation(
+                    "targets.java.graalvm.output must differ from targets.java.jvm.output"
+                        .to_string(),
+                ));
+            }
+            if self.is_java_android_enabled()
+                && self.java_graalvm_output() == self.java_android_output()
+            {
+                return Err(ConfigError::Validation(
+                    "targets.java.graalvm.output must differ from targets.java.android.output"
+                        .to_string(),
+                ));
+            }
+        }
+
         if self.is_python_enabled()
             && let Some(interpreters) = self.targets.python.wheel.interpreters.as_ref()
         {
@@ -800,6 +826,19 @@ impl Config {
         self.targets.java.android.enabled
     }
 
+    pub fn is_java_graalvm_enabled(&self) -> bool {
+        self.targets.java.graalvm.enabled
+    }
+
+    pub fn should_process_java_graalvm(&self, experimental_flag: bool) -> bool {
+        self.is_java_graalvm_enabled()
+            && (experimental_flag
+                || self.is_experimental_enabled(&Experimental::Feature {
+                    target: Target::Java,
+                    name: "graalvm",
+                }))
+    }
+
     pub fn is_enabled(&self, target: Target) -> bool {
         match target {
             Target::Swift => self.is_apple_enabled(),
@@ -931,6 +970,23 @@ impl Config {
 
     pub fn java_android_min_sdk(&self) -> u32 {
         self.targets.java.android.min_sdk
+    }
+
+    pub fn java_graalvm_output(&self) -> PathBuf {
+        self.targets.java.graalvm.output.clone()
+    }
+
+    pub fn java_graalvm_requested_host_targets(&self) -> &[JavaHostTarget] {
+        self.targets
+            .java
+            .graalvm
+            .host_targets
+            .as_deref()
+            .unwrap_or(JavaHostTarget::DEFAULTS)
+    }
+
+    pub fn java_graalvm_host_targets(&self) -> std::result::Result<Vec<JavaHostTarget>, String> {
+        JavaHostTarget::resolve_requested(self.java_graalvm_requested_host_targets())
     }
 
     pub fn python_output(&self) -> PathBuf {

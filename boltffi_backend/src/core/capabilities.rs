@@ -44,6 +44,8 @@ pub enum BridgeCapability {
     CAbi,
     /// JNI method and callback surface.
     Jni,
+    /// GraalVM Native Image static C interop surface.
+    GraalVmStatic,
     /// Wasm exports, imports, and linear-memory protocol.
     Wasm,
     /// CPython extension surface.

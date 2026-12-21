@@ -244,6 +244,15 @@ fn generate_typescript(config: &Config, options: &GenerateOptions) -> Result<()>
 
 fn generate_java(config: &Config, options: &GenerateOptions) -> Result<()> {
     let plan = JavaPlan::resolve(config, options.output.clone())?;
+    if plan.platform().is_graalvm_static()
+        && !config.should_process_java_graalvm(options.experimental)
+    {
+        return Err(CliError::CommandFailed {
+            command: "java.graalvm is experimental, use --experimental flag or add \"java.graalvm\" to [experimental]"
+                .to_owned(),
+            status: None,
+        });
+    }
     let cargo_args = generation_cargo_args(config, Some(TargetSection::Java), options);
     ensure_java_cargo_target_unset(&cargo_args, plan.platform())?;
     let expansion = BindingExpansion::resolve(config, &cargo_args)?;
@@ -265,6 +274,7 @@ fn ensure_java_cargo_target_unset(cargo_args: &[String], platform: JavaPlatform)
     let (targets, source) = match platform {
         JavaPlatform::Jvm => ("desktop targets", "targets.java.jvm.host_targets"),
         JavaPlatform::Android => ("Android targets", "targets.android.architectures"),
+        JavaPlatform::GraalVm => ("desktop targets", "targets.java.graalvm.host_targets"),
     };
     Err(CliError::CommandFailed {
         command: format!(
@@ -281,32 +291,10 @@ fn resolve_java_generations(
 ) -> Result<Vec<TargetGeneration>> {
     match plan.platform() {
         JavaPlatform::Jvm => {
-            let targets =
-                config
-                    .java_jvm_host_targets()
-                    .map_err(|message| CliError::CommandFailed {
-                        command: message,
-                        status: None,
-                    })?;
-            Ok(NativeHostToolchain::discover_matrix(
-                expansion.toolchain_selector(),
-                expansion.cargo_args().as_slice(),
-                expansion.selected_library().cargo_manifest_path(),
-                &targets,
-            )?
-            .into_iter()
-            .map(|(target, toolchain)| {
-                let triple = toolchain.rust_target_triple().to_owned();
-                let generation = expansion
-                    .generation()
-                    .triple(triple.clone())
-                    .cargo_environment(toolchain.cargo_environment());
-                TargetGeneration::new(
-                    format!("{} [{triple}]", target.canonical_name()),
-                    generation,
-                )
-            })
-            .collect())
+            resolve_desktop_java_generations(expansion, config.java_jvm_host_targets())
+        }
+        JavaPlatform::GraalVm => {
+            resolve_desktop_java_generations(expansion, config.java_graalvm_host_targets())
         }
         JavaPlatform::Android => {
             let toolchain = AndroidToolchain::discover(
@@ -327,6 +315,35 @@ fn resolve_java_generations(
                 .collect()
         }
     }
+}
+
+fn resolve_desktop_java_generations(
+    expansion: &BindingExpansion,
+    targets: std::result::Result<Vec<crate::target::JavaHostTarget>, String>,
+) -> Result<Vec<TargetGeneration>> {
+    let targets = targets.map_err(|message| CliError::CommandFailed {
+        command: message,
+        status: None,
+    })?;
+    Ok(NativeHostToolchain::discover_matrix(
+        expansion.toolchain_selector(),
+        expansion.cargo_args().as_slice(),
+        expansion.selected_library().cargo_manifest_path(),
+        &targets,
+    )?
+    .into_iter()
+    .map(|(target, toolchain)| {
+        let triple = toolchain.rust_target_triple().to_owned();
+        let generation = expansion
+            .generation()
+            .triple(triple.clone())
+            .cargo_environment(toolchain.cargo_environment());
+        TargetGeneration::new(
+            format!("{} [{triple}]", target.canonical_name()),
+            generation,
+        )
+    })
+    .collect())
 }
 
 pub fn run_java_generations(
@@ -355,18 +372,29 @@ fn write_java(
         true => JavaDesktopLoader::Bundled,
         false => JavaDesktopLoader::None,
     };
+    let graalvm_static = plan.platform().is_graalvm_static();
     let mut outputs = generations.into_iter().map(|generation| {
         let (target_label, generation) = generation.into_parts();
+        let generation = if graalvm_static {
+            generation
+                .coverage_mode(CoverageMode::Complete)
+                .java_package(config.java_package())
+                .java_file(config.java_module_name())
+                .java_version(plan.version())
+                .java_graalvm_static(artifact_name)
+        } else {
+            generation
+                .coverage_mode(CoverageMode::Partial)
+                .java_package(config.java_package())
+                .java_file(config.java_module_name())
+                .java_android_library(libraries.android().as_str())
+                .java_desktop_jni_library(libraries.desktop_jni().as_str())
+                .java_desktop_fallback_library(libraries.desktop_fallback().as_str())
+                .java_desktop_loader(desktop_loader)
+                .java_version(plan.version())
+                .java_c_header(PathBuf::from("jni").join(format!("{artifact_name}.h")))
+        };
         generation
-            .coverage_mode(CoverageMode::Partial)
-            .java_package(config.java_package())
-            .java_file(config.java_module_name())
-            .java_android_library(libraries.android().as_str())
-            .java_desktop_jni_library(libraries.desktop_jni().as_str())
-            .java_desktop_fallback_library(libraries.desktop_fallback().as_str())
-            .java_desktop_loader(desktop_loader)
-            .java_version(plan.version())
-            .java_c_header(PathBuf::from("jni").join(format!("{artifact_name}.h")))
             .render(bindgen_target)
             .map_err(|error| target_generation_error(target_name, &target_label, error))
             .map(|output| RenderedJava {
@@ -1347,6 +1375,36 @@ version = "0.1.0"
             error,
             CliError::CommandFailed { command, status: None }
                 if command == "both targets.java.jvm.enabled and targets.java.android.enabled are false"
+        ));
+    }
+
+    #[test]
+    fn java_graalvm_generation_requires_the_experimental_gate_before_cargo_probing() {
+        let config = parse_config(
+            r#"
+[package]
+name = "demo"
+
+[targets.java.graalvm]
+enabled = true
+"#,
+        );
+        let error = run_generation(
+            &config,
+            &GenerateOptions {
+                target: GenerateTarget::Java,
+                output: None,
+                experimental: false,
+                cargo_args: Vec::new(),
+                deny_skipped: false,
+            },
+        )
+        .expect_err("graalvm java generation should require opt-in");
+
+        assert!(matches!(
+            error,
+            CliError::CommandFailed { command, status: None }
+                if command.contains("java.graalvm is experimental")
         ));
     }
 

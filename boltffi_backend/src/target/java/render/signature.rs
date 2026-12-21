@@ -184,6 +184,22 @@ impl DefaultOverload<ValueType> {
     }
 }
 
+impl fmt::Display for CallSignature {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}(", self.name)?;
+        formatter.write_str(
+            &self
+                .parameters
+                .as_slice()
+                .iter()
+                .map(|parameter| parameter.ty().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+        )?;
+        write!(formatter, ") -> {}", self.returns)
+    }
+}
+
 impl JvmParameter for Parameter<ValueType> {
     fn slot_width(&self) -> SlotWidth {
         self.ty.slot_width()

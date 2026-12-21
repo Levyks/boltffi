@@ -8,7 +8,7 @@ use std::{
 
 use boltffi_backend::{
     CoverageMode, DeclarationLabel, Error, GeneratedOutput,
-    target::java::{JavaDesktopLoader, JavaHost, JavaVersion},
+    target::java::{GraalVmJavaHost, JavaDesktopLoader, JavaHost, JavaVersion},
 };
 use boltffi_binding::DeclarationRef;
 
@@ -2309,6 +2309,13 @@ fn render_with_host(source: &str, host: JavaHost) -> GeneratedOutput {
         .expect("Java target should render")
 }
 
+fn render_graalvm(source: &str) -> GeneratedOutput {
+    GraalVmJavaHost::for_version("com.boltffi.demo", "Demo", JavaVersion::JAVA_8, "demo")
+        .expect("GraalVM Java host")
+        .render_with_coverage(&bindings(source), CoverageMode::Complete)
+        .expect("GraalVM Java target should render")
+}
+
 fn validate_host(host: JavaHost) -> Result<GeneratedOutput, Error> {
     host.render_with_coverage(&bindings(""), CoverageMode::Complete)
 }
@@ -4117,6 +4124,200 @@ fn temporary_directory(prefix: &str) -> PathBuf {
         .expect("system time after epoch")
         .as_nanos();
     std::env::temp_dir().join(format!("{prefix}-{}-{nonce}", std::process::id()))
+}
+
+#[test]
+fn graalvm_static_renders_primitive_functions_deterministically() {
+    let first = render_graalvm(PRIMITIVE_FUNCTIONS);
+    let second = render_graalvm(PRIMITIVE_FUNCTIONS);
+    assert_eq!(
+        first, second,
+        "GraalVM static generation must be deterministic"
+    );
+
+    let module = java_source(&first, "com.boltffi.demo", "Demo");
+    assert!(module.contains(
+        "@org.graalvm.nativeimage.c.function.CLibrary(value = \"demo\", requireStatic = true)"
+    ));
+    assert!(module.contains("final class StaticCalls"));
+    assert!(module.contains(
+        "@org.graalvm.nativeimage.c.function.CFunction(\"boltffi_graalvm_boltffi_function_"
+    ));
+    assert!(module.contains("return StaticCalls.boltffi_graalvm_boltffi_function_"));
+    assert!(!module.contains("System.loadLibrary"));
+    assert!(!module.contains("BoltFFINativeRuntime"));
+    assert!(!module.contains("static native int boltffi_function_4demo7enabled"));
+
+    let shim = first
+        .files()
+        .iter()
+        .find(|file| file.path().as_path() == Path::new("graalvm/boltffi_graalvm.c"))
+        .expect("GraalVM static shim source")
+        .contents();
+    assert!(shim.contains("#include \"boltffi.h\""));
+    assert!(shim.contains("boltffi_graalvm_boltffi_function_4demo8carriers("));
+    assert!(shim.contains("int8_t boltffi_graalvm_boltffi_function_4demo7enabled(int8_t flag)"));
+    assert!(shim.contains("return (int8_t)(boltffi_function_4demo7enabled((bool)flag) ? 1 : 0);"));
+
+    let header = first
+        .files()
+        .iter()
+        .find(|file| file.path().as_path() == Path::new("graalvm/boltffi.h"))
+        .expect("GraalVM static C header");
+    assert!(
+        header
+            .contents()
+            .contains("boltffi_function_4demo8carriers")
+    );
+}
+
+#[test]
+fn graalvm_static_reports_unsupported_function_with_symbol_signature_and_reason() {
+    let source = r#"
+        #[export]
+        pub fn greet(name: String) -> String { name }
+    "#;
+    let error =
+        GraalVmJavaHost::for_version("com.boltffi.demo", "Demo", JavaVersion::JAVA_8, "demo")
+            .expect("GraalVM Java host")
+            .render_with_coverage(&bindings(source), CoverageMode::Complete)
+            .expect_err("string parameter is outside the primitive slice");
+
+    let message = error.to_string();
+    assert!(message.contains("java-graalvm"), "{message}");
+    assert!(
+        message.contains("boltffi_function_4demo5greet"),
+        "{message}"
+    );
+    assert!(message.contains("greet("), "{message}");
+    assert!(
+        message.contains("only direct primitive parameters"),
+        "{message}"
+    );
+}
+
+#[test]
+fn graalvm_static_public_api_matches_jvm_api_for_primitive_functions() {
+    let Some(compiler) = JavaCompiler::discover() else {
+        return;
+    };
+    let directory = temporary_directory("boltffi-java-graalvm-abi");
+    let jvm_classes = directory.join("jvm");
+    let static_classes = directory.join("static");
+    let stub_dir = directory.join("stubs");
+    fs::create_dir_all(&jvm_classes).expect("jvm classes directory");
+    fs::create_dir_all(&static_classes).expect("static classes directory");
+    fs::create_dir_all(stub_dir.join("org/graalvm/nativeimage/c/function"))
+        .expect("stub directory");
+
+    let stub_sources = [
+        (
+            "org/graalvm/nativeimage/c/function/CLibrary.java",
+            r#"package org.graalvm.nativeimage.c.function;
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target({ElementType.TYPE, ElementType.METHOD})
+public @interface CLibrary {
+    String value();
+    boolean requireStatic() default false;
+}
+"#,
+        ),
+        (
+            "org/graalvm/nativeimage/c/function/CFunction.java",
+            r#"package org.graalvm.nativeimage.c.function;
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.METHOD)
+public @interface CFunction {
+    String value() default "";
+}
+"#,
+        ),
+    ];
+    let mut stub_paths = Vec::new();
+    for (relative, contents) in stub_sources {
+        let path = stub_dir.join(relative);
+        fs::write(&path, contents).expect("write annotation stub");
+        stub_paths.push(path);
+    }
+
+    let jvm_output = render(PRIMITIVE_FUNCTIONS);
+    let static_output = render_graalvm(PRIMITIVE_FUNCTIONS);
+    let write_sources = |output: &GeneratedOutput, root: &Path| -> Vec<PathBuf> {
+        output
+            .files()
+            .iter()
+            .filter(|file| {
+                file.path()
+                    .as_path()
+                    .extension()
+                    .is_some_and(|extension| extension == "java")
+            })
+            .map(|file| {
+                let path = root.join(file.path().as_path());
+                fs::create_dir_all(path.parent().expect("source parent"))
+                    .expect("source parent directory");
+                fs::write(&path, file.contents()).expect("write generated Java source");
+                path
+            })
+            .collect()
+    };
+    let jvm_sources = write_sources(&jvm_output, &directory.join("jvm-src"));
+    let static_sources = write_sources(&static_output, &directory.join("static-src"));
+
+    let compile = |classes: &Path, sources: &[PathBuf], classpath: Option<&Path>| -> bool {
+        let mut javac = Command::new("javac");
+        javac.args(["-encoding", "UTF-8"]);
+        if !compiler.configure_release(&mut javac, 8) {
+            return false;
+        }
+        if let Some(classpath) = classpath {
+            javac.arg("-cp").arg(classpath);
+        }
+        let output = javac
+            .arg("-d")
+            .arg(classes)
+            .args(sources)
+            .output()
+            .expect("javac should execute");
+        assert!(
+            output.status.success(),
+            "javac failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    };
+    if !compile(&jvm_classes, &jvm_sources, None) {
+        fs::remove_dir_all(&directory).expect("cleanup ABI directory");
+        return;
+    }
+    let stub_classes = stub_dir.join("stub-classes");
+    compile(&stub_classes, &stub_paths, None);
+    compile(&static_classes, &static_sources, Some(&stub_classes));
+
+    let api = |classes: &Path| -> String {
+        let output = Command::new("javap")
+            .args(["-protected", "-s", "-constants", "-cp"])
+            .arg(classes)
+            .arg("com.boltffi.demo.Demo")
+            .output()
+            .expect("javap should execute");
+        assert!(
+            output.status.success(),
+            "javap failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let jvm_api = api(&jvm_classes);
+    let static_api = api(&static_classes);
+    assert_eq!(
+        static_api, jvm_api,
+        "public Java API must match JVM variant"
+    );
+    assert!(jvm_api.contains("com.boltffi.demo.Demo"));
+    fs::remove_dir_all(&directory).expect("cleanup ABI directory");
 }
 
 #[test]

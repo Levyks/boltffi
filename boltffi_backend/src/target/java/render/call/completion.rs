@@ -1,5 +1,5 @@
 use super::*;
-use crate::bridge::jni::CallbackCompletionPayloadValue;
+use crate::target::java::bridge::CallbackCompletionPayloadValue;
 
 impl CallReturn {
     pub fn completion_statements(

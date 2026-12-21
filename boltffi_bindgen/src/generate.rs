@@ -11,7 +11,7 @@ use boltffi_backend::target::{
     csharp::CSharpHost,
     dart::DartHost,
     dart_web::DartWebHost,
-    java::{JavaDesktopLoader, JavaHost, JavaVersion},
+    java::{GraalVmJavaHost, JavaDesktopLoader, JavaHost, JavaVersion},
     kmp::{DEFAULT_KMP_MODULE_NAME, DEFAULT_KMP_PACKAGE_NAME, KmpHost, KmpSupportMode},
     kotlin::{KotlinApiStyle, KotlinDesktopLoader, KotlinFactoryStyle, KotlinHost},
     python::PythonCExtHost,
@@ -65,6 +65,7 @@ pub struct Generation {
     java_c_header: Option<PathBuf>,
     java_desktop_loader: JavaDesktopLoader,
     java_version: JavaVersion,
+    java_graalvm_library: Option<String>,
     kotlin_package: Option<String>,
     kotlin_file: Option<String>,
     kotlin_android_library: Option<String>,
@@ -121,6 +122,7 @@ impl Generation {
             java_c_header: None,
             java_desktop_loader: JavaDesktopLoader::default(),
             java_version: JavaVersion::default(),
+            java_graalvm_library: None,
             kotlin_package: None,
             kotlin_file: None,
             kotlin_android_library: None,
@@ -261,6 +263,12 @@ impl Generation {
     /// Sets the generated Java source and runtime release.
     pub fn java_version(mut self, version: JavaVersion) -> Self {
         self.java_version = version;
+        self
+    }
+
+    /// Selects the GraalVM Native Image static Java variant and its static archive name.
+    pub fn java_graalvm_static(mut self, library: impl Into<String>) -> Self {
+        self.java_graalvm_library = Some(library.into());
         self
     }
 
@@ -527,6 +535,12 @@ impl Generation {
             .as_deref()
             .unwrap_or("com.example.boltffi");
         let file = self.java_file.as_deref().unwrap_or("BoltFfi");
+        if let Some(library) = self.java_graalvm_library.as_deref() {
+            return GraalVmJavaHost::for_version(package, file, self.java_version, library)
+                .map_err(GenerationError::Render)?
+                .render_with_coverage(bindings, self.coverage)
+                .map_err(GenerationError::Render);
+        }
         self.java_host(package, file)?
             .render_with_coverage(bindings, self.coverage)
             .map_err(GenerationError::Render)

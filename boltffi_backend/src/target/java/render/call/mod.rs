@@ -11,8 +11,8 @@ use boltffi_binding::{
 };
 
 use crate::{
-    bridge::jni::JniBridgeContract,
     core::{AuxChunk, Emitted, RenderContext, Result},
+    target::java::bridge::JavaBridge,
     target::java::{
         JavaHost, JavaPackage, JavaVersion,
         admission::{FunctionShape, ReceiverSupport},
@@ -78,7 +78,7 @@ pub struct ValueCalls {
 
 #[derive(Clone, Copy)]
 pub struct AssociatedCallContext<'scope, 'bindings> {
-    bridge: &'scope JniBridgeContract,
+    bridge: &'scope dyn JavaBridge,
     native_owner: &'scope TypeIdentifier,
     package: Option<&'scope JavaPackage>,
     version: JavaVersion,
@@ -188,7 +188,7 @@ struct CallReturnRender<'context> {
 
 #[derive(Clone, Copy)]
 pub struct CallScope<'scope, 'bindings> {
-    bridge: &'scope JniBridgeContract,
+    bridge: &'scope dyn JavaBridge,
     native_owner: &'scope TypeIdentifier,
     version: JavaVersion,
     context: &'scope RenderContext<'bindings, Native>,
@@ -205,7 +205,7 @@ pub enum ErrorConversion {
 impl Call {
     pub fn from_function(
         declaration: &FunctionDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         version: JavaVersion,
         context: &RenderContext<Native>,
@@ -225,7 +225,7 @@ impl Call {
         name: Identifier,
         symbol: &NativeSymbol,
         callable: &Signature<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         version: JavaVersion,
         context: &RenderContext<Native>,
@@ -244,7 +244,7 @@ impl Call {
 
     pub fn from_initializer(
         declaration: &InitializerDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         package: Option<&JavaPackage>,
         version: JavaVersion,
@@ -281,7 +281,7 @@ impl Call {
 
     pub fn from_class_factory(
         declaration: &InitializerDecl<Native>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         package: Option<&JavaPackage>,
         version: JavaVersion,
@@ -298,7 +298,7 @@ impl Call {
     pub fn from_method(
         declaration: &MethodDecl<Native, NativeSymbol>,
         receiver: Option<Receiver>,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         native_owner: &TypeIdentifier,
         package: Option<&JavaPackage>,
         version: JavaVersion,
@@ -848,7 +848,7 @@ impl ValueCalls {
 
 impl<'scope, 'bindings> AssociatedCallContext<'scope, 'bindings> {
     pub fn local(
-        bridge: &'scope JniBridgeContract,
+        bridge: &'scope dyn JavaBridge,
         native_owner: &'scope TypeIdentifier,
         version: JavaVersion,
         context: &'scope RenderContext<'bindings, Native>,
@@ -863,7 +863,7 @@ impl<'scope, 'bindings> AssociatedCallContext<'scope, 'bindings> {
     }
 
     pub fn nested(
-        bridge: &'scope JniBridgeContract,
+        bridge: &'scope dyn JavaBridge,
         native_owner: &'scope TypeIdentifier,
         package: &'scope JavaPackage,
         version: JavaVersion,
@@ -898,7 +898,7 @@ impl ValueReceiver {
 
 impl<'scope, 'bindings> CallScope<'scope, 'bindings> {
     pub fn api(
-        bridge: &'scope JniBridgeContract,
+        bridge: &'scope dyn JavaBridge,
         native_owner: &'scope TypeIdentifier,
         version: JavaVersion,
         context: &'scope RenderContext<'bindings, Native>,
@@ -915,7 +915,7 @@ impl<'scope, 'bindings> CallScope<'scope, 'bindings> {
     }
 
     fn class_initializer(
-        bridge: &'scope JniBridgeContract,
+        bridge: &'scope dyn JavaBridge,
         native_owner: &'scope TypeIdentifier,
         package: Option<&'scope JavaPackage>,
         version: JavaVersion,
@@ -933,7 +933,7 @@ impl<'scope, 'bindings> CallScope<'scope, 'bindings> {
     }
 
     fn class_factory(
-        bridge: &'scope JniBridgeContract,
+        bridge: &'scope dyn JavaBridge,
         native_owner: &'scope TypeIdentifier,
         version: JavaVersion,
         context: &'scope RenderContext<'bindings, Native>,
@@ -954,7 +954,7 @@ impl BoundParameter {
     fn from_declaration(
         parameter: &Param<Native>,
         receive: Receive,
-        bridge: &JniBridgeContract,
+        bridge: &dyn JavaBridge,
         version: JavaVersion,
         context: &RenderContext<Native>,
         package: Option<&JavaPackage>,
