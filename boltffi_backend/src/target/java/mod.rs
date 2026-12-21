@@ -4,6 +4,7 @@ mod admission;
 mod bridge;
 mod codec;
 mod graalvm;
+mod graalvm_codegen;
 mod name_style;
 mod primitive;
 mod render;

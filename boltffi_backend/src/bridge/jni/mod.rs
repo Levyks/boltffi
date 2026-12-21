@@ -23,6 +23,7 @@ pub use contract::{
     JvmMethodReturn, NativeMethod, NativeParameter, NativeParameterKind, NativeReturn, OptionArray,
     OptionParameter, RecordParameter, RecordValue, ScalarParameter, ScalarReturn, VectorArray,
 };
+pub(crate) use contract::{UpcallArgument, UpcallKind};
 pub use name::{JniSymbolName, JvmClassPath, JvmNameSegment};
 
 /// The bridge name JNI contract errors report.

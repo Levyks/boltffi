@@ -77,19 +77,31 @@ fn generates_primitive_graalvm_java_variant_deterministically() {
         "@org.graalvm.nativeimage.c.function.CLibrary(value = \"java_graalvm_primitives_fixture\", requireStatic = true)"
     ));
     assert!(java_source.contains(
-        "@org.graalvm.nativeimage.c.function.CFunction(\"boltffi_graalvm_boltffi_function_"
+        "@org.graalvm.nativeimage.c.function.CFunction(\"boltffi_graalvm_java_graalvm_primitives_fixture_init\")"
+    ));
+    assert!(java_source.contains(
+        "@org.graalvm.nativeimage.c.function.CFunction(\"boltffi_graalvm_java_graalvm_primitives_fixture_shim_boltffi_function_"
+    ));
+    assert!(java_source.contains(
+        "StaticCalls.boltffi_graalvm_java_graalvm_primitives_fixture_shim_boltffi_function_31java_graalvm_primitives_fixture7add_i32("
     ));
     assert!(java_source.contains("public static int addI32(int left, int right)"));
     assert!(java_source.contains("public static boolean echoBool(boolean value)"));
     assert!(!java_source.contains("System.loadLibrary"));
     assert!(!java_source.contains("BoltFFINativeRuntime"));
+    assert!(!java_source.contains("static native int boltffi_function_"));
 
     let shim = String::from_utf8(first_shim.clone()).expect("shim is UTF-8");
     assert!(shim.starts_with("#include \"boltffi.h\"\n"));
     assert!(shim.contains(
-        "int32_t boltffi_graalvm_boltffi_function_31java_graalvm_primitives_fixture7add_i32("
+        "void boltffi_graalvm_java_graalvm_primitives_fixture_shim_boltffi_function_31java_graalvm_primitives_fixture7add_i32(const uint8_t *args_ptr, uint8_t *out_ptr)"
     ));
-    assert!(shim.contains("int8_t boltffi_graalvm_boltffi_function_31java_graalvm_primitives_fixture9echo_bool(int8_t value)"));
+    assert!(shim.contains(
+        "void boltffi_graalvm_java_graalvm_primitives_fixture_shim_boltffi_function_31java_graalvm_primitives_fixture9echo_bool(const uint8_t *args_ptr, uint8_t *out_ptr)"
+    ));
+    assert!(shim.contains(
+        "boltffi_function_31java_graalvm_primitives_fixture7add_i32((int32_t)(args[0]), (int32_t)(args[1]))"
+    ));
     assert!(String::from_utf8_lossy(&first_header).contains("boltffi_function_31java_graal"));
 
     let second = boltffi(

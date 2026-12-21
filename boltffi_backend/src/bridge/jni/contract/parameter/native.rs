@@ -113,6 +113,46 @@ impl NativeParameter {
         }
     }
 
+    /// Returns scalar parameter details when this parameter carries a scalar.
+    pub fn scalar(&self) -> Option<&ScalarParameter> {
+        match &self.kind {
+            NativeParameterKind::Scalar(parameter) => Some(parameter),
+            _ => None,
+        }
+    }
+
+    /// Returns optional-scalar parameter details when this parameter carries an option.
+    pub fn option(&self) -> Option<&OptionParameter> {
+        match &self.kind {
+            NativeParameterKind::Option(parameter) => Some(parameter),
+            _ => None,
+        }
+    }
+
+    /// Returns callback-handle parameter details when this parameter carries a callback.
+    pub fn callback(&self) -> Option<&CallbackParameter> {
+        match &self.kind {
+            NativeParameterKind::Callback(parameter) => Some(parameter),
+            _ => None,
+        }
+    }
+
+    /// Returns closure parameter details when this parameter carries a closure.
+    pub fn closure(&self) -> Option<&ClosureParameter> {
+        match &self.kind {
+            NativeParameterKind::Closure(parameter) => Some(parameter),
+            _ => None,
+        }
+    }
+
+    /// Returns continuation parameter details when this parameter carries a continuation.
+    pub fn continuation(&self) -> Option<&ContinuationParameter> {
+        match &self.kind {
+            NativeParameterKind::Continuation(parameter) => Some(parameter),
+            _ => None,
+        }
+    }
+
     /// Returns direct-vector parameter details when this parameter carries a Java array.
     pub fn direct_vector(&self) -> Option<&DirectVectorParameter> {
         match &self.kind {

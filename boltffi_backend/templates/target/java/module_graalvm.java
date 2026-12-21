@@ -5,7 +5,7 @@ package {{ package }};
 {%- endfor %}
 
 final class {{ native_owner }} {
-    static void ensureInitialized() {}
+{{ ensure_initialized }}
     private {{ native_owner }}() {}
 {%- for method in native_methods %}
 
@@ -21,6 +21,8 @@ final class StaticCalls {
 {{ call }}
 {%- endfor %}
 }
+
+{{ static_support }}
 {%- for helper in helpers %}
 
 {{ helper }}

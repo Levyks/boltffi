@@ -2310,7 +2310,11 @@ fn render_with_host(source: &str, host: JavaHost) -> GeneratedOutput {
 }
 
 fn render_graalvm(source: &str) -> GeneratedOutput {
-    GraalVmJavaHost::for_version("com.boltffi.demo", "Demo", JavaVersion::JAVA_8, "demo")
+    render_graalvm_with_library(source, "demo")
+}
+
+fn render_graalvm_with_library(source: &str, library: &str) -> GeneratedOutput {
+    GraalVmJavaHost::for_version("com.boltffi.demo", "Demo", JavaVersion::JAVA_8, library)
         .expect("GraalVM Java host")
         .render_with_coverage(&bindings(source), CoverageMode::Complete)
         .expect("GraalVM Java target should render")
@@ -4141,9 +4145,19 @@ fn graalvm_static_renders_primitive_functions_deterministically() {
     ));
     assert!(module.contains("final class StaticCalls"));
     assert!(module.contains(
-        "@org.graalvm.nativeimage.c.function.CFunction(\"boltffi_graalvm_boltffi_function_"
+        "@org.graalvm.nativeimage.c.function.CFunction(\"boltffi_graalvm_demo_shim_boltffi_function_"
     ));
-    assert!(module.contains("return StaticCalls.boltffi_graalvm_boltffi_function_"));
+    assert!(
+        module.contains("StaticCalls.boltffi_graalvm_demo_shim_boltffi_function_4demo8carriers(")
+    );
+    assert!(
+        module.contains(
+            "@org.graalvm.nativeimage.c.function.CFunction(\"boltffi_graalvm_demo_init\")"
+        )
+    );
+    assert!(module.contains(
+        "StaticCalls.boltffi_graalvm_demo_init(org.graalvm.nativeimage.CurrentIsolate.getIsolate())"
+    ));
     assert!(!module.contains("System.loadLibrary"));
     assert!(!module.contains("BoltFFINativeRuntime"));
     assert!(!module.contains("static native int boltffi_function_4demo7enabled"));
@@ -4155,9 +4169,14 @@ fn graalvm_static_renders_primitive_functions_deterministically() {
         .expect("GraalVM static shim source")
         .contents();
     assert!(shim.contains("#include \"boltffi.h\""));
-    assert!(shim.contains("boltffi_graalvm_boltffi_function_4demo8carriers("));
-    assert!(shim.contains("int8_t boltffi_graalvm_boltffi_function_4demo7enabled(int8_t flag)"));
-    assert!(shim.contains("return (int8_t)(boltffi_function_4demo7enabled((bool)flag) ? 1 : 0);"));
+    assert!(shim.contains(
+        "void boltffi_graalvm_demo_shim_boltffi_function_4demo8carriers(const uint8_t *args_ptr, uint8_t *out_ptr)"
+    ));
+    assert!(shim.contains(
+        "void boltffi_graalvm_demo_shim_boltffi_function_4demo7enabled(const uint8_t *args_ptr, uint8_t *out_ptr)"
+    ));
+    assert!(shim.contains("bool flag = (bool)((args[0]) != 0);"));
+    assert!(shim.contains("boltffi_function_4demo7enabled(flag)"));
 
     let header = first
         .files()
@@ -4175,25 +4194,151 @@ fn graalvm_static_renders_primitive_functions_deterministically() {
 fn graalvm_static_reports_unsupported_function_with_symbol_signature_and_reason() {
     let source = r#"
         #[export]
-        pub fn greet(name: String) -> String { name }
+        pub fn bump(value: &mut i32) { *value += 1; }
     "#;
     let error =
         GraalVmJavaHost::for_version("com.boltffi.demo", "Demo", JavaVersion::JAVA_8, "demo")
             .expect("GraalVM Java host")
             .render_with_coverage(&bindings(source), CoverageMode::Complete)
-            .expect_err("string parameter is outside the primitive slice");
+            .expect_err("mutable direct parameters are unsupported by the Java target");
 
     let message = error.to_string();
     assert!(message.contains("java-graalvm"), "{message}");
+    assert!(message.contains("boltffi_function_4demo4bump"), "{message}");
+    assert!(message.contains("bump()"), "{message}");
     assert!(
-        message.contains("boltffi_function_4demo5greet"),
+        message.contains("mutable direct function parameter"),
         "{message}"
     );
-    assert!(message.contains("greet("), "{message}");
+}
+
+#[test]
+fn graalvm_static_reports_unsupported_callback_with_symbol_signature_and_reason() {
+    let source = r#"
+        #[export]
+        pub trait Listener {
+            fn make_handler(&self) -> impl Fn(u32) -> u32;
+        }
+
+        #[export]
+        pub fn make_listener() -> Box<dyn Listener> { loop {} }
+    "#;
+    let error =
+        GraalVmJavaHost::for_version("com.boltffi.demo", "Demo", JavaVersion::JAVA_8, "demo")
+            .expect("GraalVM Java host")
+            .render_with_coverage(&bindings(source), CoverageMode::Complete)
+            .expect_err("callback closure return is unsupported by the static Java target");
+
+    let message = error.to_string();
+    assert!(message.contains("java-graalvm"), "{message}");
+    assert!(message.contains("callback listener"), "{message}");
     assert!(
-        message.contains("only direct primitive parameters"),
+        message.contains("___ListenerVTable_make_handler"),
         "{message}"
     );
+    assert!(
+        message.contains("ListenerCallbacks.make_handler(J)J"),
+        "{message}"
+    );
+    assert!(
+        message.contains("closure returns are not supported by the Java target"),
+        "{message}"
+    );
+}
+
+#[test]
+fn graalvm_static_namespaces_generated_symbols_by_library() {
+    let first = render_graalvm_with_library(CALLBACKS, "alpha");
+    let second = render_graalvm_with_library(CALLBACKS, "beta");
+
+    for (output, library, other) in [(&first, "alpha", "beta"), (&second, "beta", "alpha")] {
+        let prefix = format!("boltffi_graalvm_{library}_");
+        let other_prefix = format!("boltffi_graalvm_{other}_");
+        let shim = output
+            .files()
+            .iter()
+            .find(|file| file.path().as_path() == Path::new("graalvm/boltffi_graalvm.c"))
+            .expect("GraalVM static shim source")
+            .contents();
+        assert!(shim.contains(&format!(
+            "void {prefix}shim_boltffi_function_4demo7consume("
+        )));
+        assert!(shim.contains(&format!("void {prefix}init(void *isolate)")));
+        assert!(shim.contains(&format!(
+            "extern void {prefix}entry_cb_ValueCallbackCallbacks_apply("
+        )));
+        assert!(!shim.contains(&other_prefix), "library prefix leaked");
+        let module = java_source(output, "com.boltffi.demo", "Demo");
+        assert!(module.contains(&format!(
+            "@org.graalvm.nativeimage.c.function.CFunction(\"{prefix}init\")"
+        )));
+        assert!(module.contains(&format!(
+            "@org.graalvm.nativeimage.c.function.CEntryPoint(name = \"{prefix}entry_cb_"
+        )));
+        assert!(!module.contains(&other_prefix));
+    }
+}
+
+#[test]
+fn graalvm_static_renders_extended_java_surface_with_complete_coverage() {
+    for (label, source) in [
+        ("callbacks", CALLBACKS),
+        ("encoded callbacks", ENCODED_CALLBACKS),
+        ("closures", CLOSURES),
+        ("async functions", ASYNC_FUNCTIONS),
+        ("async callbacks", ASYNC_CALLBACKS),
+        ("async returned callbacks", ASYNC_RETURNED_CALLBACKS),
+        ("streams", STREAMS),
+        ("classes", CLASSES),
+        ("enums", ENUMS),
+        ("encoded record", ENCODED_RECORD),
+        ("custom types", CUSTOM_TYPES),
+        ("associated constants", ASSOCIATED_CONSTANTS),
+        ("top level constants", TOP_LEVEL_CONSTANTS),
+    ] {
+        let output = render_graalvm(source);
+        assert!(
+            output.coverage().unsupported().is_empty(),
+            "{label} should render with complete coverage"
+        );
+        assert!(
+            output
+                .files()
+                .iter()
+                .any(|file| file.path().as_path().ends_with("boltffi_graalvm.c")),
+            "{label} should emit static C shims"
+        );
+    }
+}
+
+#[test]
+fn graalvm_static_renders_async_rust_owned_callback_handles() {
+    let source = support::fixtures(&["callback/returned_async_callback_return_shapes"]);
+    let output = render_graalvm(&source);
+    let callback = demo_source(&output, "Listener");
+    let module = demo_source(&output, "Demo");
+
+    assert!(callback.contains("final class ListenerHandle"));
+    assert!(callback.contains("public java.util.concurrent.CompletableFuture<String> name()"));
+    assert!(callback.contains("static void complete_name(long callbackData, byte[] result)"));
+    assert!(callback.contains("static void complete_point(long callbackData, byte[] result)"));
+    assert!(callback.contains("static void complete_child(long callbackData, long result)"));
+    assert!(module.contains(
+        "@org.graalvm.nativeimage.c.function.CEntryPoint(name = \"boltffi_graalvm_demo_entry_cb_handle_ListenerCallbacks_name\")"
+    ));
+    assert!(module.contains("ListenerCallbacks.complete_child("));
+
+    let shim = output
+        .files()
+        .iter()
+        .find(|file| file.path().as_path() == Path::new("graalvm/boltffi_graalvm.c"))
+        .expect("GraalVM static shim source")
+        .contents();
+    assert!(shim.contains("static void ___ListenerVTable_name_handle_completion(void *context, FfiStatus status, FfiBuf_u8 result)"));
+    assert!(shim.contains("static void ___ListenerVTable_point_handle_completion(void *context, FfiStatus status, ___Point result)"));
+    assert!(shim.contains("static void ___ListenerVTable_child_handle_completion(void *context, FfiStatus status, BoltFFICallbackHandle result)"));
+    assert!(shim.contains("boltffi_graalvm_demo_entry_cb_handle_ListenerCallbacks_child("));
+    assert!(output.coverage().unsupported().is_empty());
 }
 
 #[test]
@@ -4234,10 +4379,108 @@ public @interface CFunction {
 }
 "#,
         ),
+        (
+            "org/graalvm/nativeimage/c/function/CEntryPoint.java",
+            r#"package org.graalvm.nativeimage.c.function;
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.METHOD)
+public @interface CEntryPoint {
+    String name() default "";
+    Builtin builtin() default Builtin.NONE;
+    enum Builtin {
+        NONE,
+        GET_CURRENT_THREAD,
+        ATTACH_THREAD,
+        DETACH_THREAD
+    }
+}
+"#,
+        ),
+        (
+            "org/graalvm/nativeimage/Isolate.java",
+            r#"package org.graalvm.nativeimage;
+public interface Isolate {}
+"#,
+        ),
+        (
+            "org/graalvm/nativeimage/IsolateThread.java",
+            r#"package org.graalvm.nativeimage;
+public interface IsolateThread {}
+"#,
+        ),
+        (
+            "org/graalvm/nativeimage/CurrentIsolate.java",
+            r#"package org.graalvm.nativeimage;
+public final class CurrentIsolate {
+    private CurrentIsolate() {}
+    public static Isolate getIsolate() { return null; }
+}
+"#,
+        ),
+        (
+            "org/graalvm/nativeimage/c/type/CCharPointer.java",
+            r#"package org.graalvm.nativeimage.c.type;
+public interface CCharPointer {
+    boolean isNull();
+    long rawValue();
+}
+"#,
+        ),
+        (
+            "org/graalvm/nativeimage/c/type/CTypeConversion.java",
+            r#"package org.graalvm.nativeimage.c.type;
+public final class CTypeConversion {
+    private CTypeConversion() {}
+    public static java.nio.ByteBuffer asByteBuffer(CCharPointer pointer, int size) {
+        return java.nio.ByteBuffer.allocate(size);
+    }
+}
+"#,
+        ),
+        (
+            "org/graalvm/word/WordFactory.java",
+            r#"package org.graalvm.word;
+public final class WordFactory {
+    private WordFactory() {}
+    public static org.graalvm.nativeimage.c.type.CCharPointer nullPointer() { return null; }
+    public static org.graalvm.nativeimage.c.type.CCharPointer pointer(long value) { return null; }
+}
+"#,
+        ),
+        (
+            "org/graalvm/nativeimage/PinnedObject.java",
+            r#"package org.graalvm.nativeimage;
+public final class PinnedObject implements AutoCloseable {
+    private PinnedObject() {}
+    public static PinnedObject create(boolean[] array) { return new PinnedObject(); }
+    public static PinnedObject create(byte[] array) { return new PinnedObject(); }
+    public static PinnedObject create(short[] array) { return new PinnedObject(); }
+    public static PinnedObject create(int[] array) { return new PinnedObject(); }
+    public static PinnedObject create(long[] array) { return new PinnedObject(); }
+    public static PinnedObject create(float[] array) { return new PinnedObject(); }
+    public static PinnedObject create(double[] array) { return new PinnedObject(); }
+    public org.graalvm.nativeimage.c.type.CCharPointer addressOfArrayElement(int index) { return null; }
+    public void close() {}
+}
+"#,
+        ),
+        (
+            "org/graalvm/nativeimage/UnmanagedMemory.java",
+            r#"package org.graalvm.nativeimage;
+public final class UnmanagedMemory {
+    private UnmanagedMemory() {}
+    public static org.graalvm.nativeimage.c.type.CCharPointer malloc(int bytes) { return null; }
+    public static void free(Object pointer) {}
+}
+"#,
+        ),
     ];
     let mut stub_paths = Vec::new();
     for (relative, contents) in stub_sources {
         let path = stub_dir.join(relative);
+        fs::create_dir_all(path.parent().expect("stub parent directory"))
+            .expect("create stub parent directory");
         fs::write(&path, contents).expect("write annotation stub");
         stub_paths.push(path);
     }

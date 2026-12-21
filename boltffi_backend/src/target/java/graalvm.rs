@@ -1,14 +1,18 @@
 //! Java target variant that links statically into GraalVM Native Image.
 
+use std::collections::{HashMap, HashSet};
+
 use boltffi_binding::{
-    Bindings, CallbackDecl, ClassDecl, ConstantDecl, Crossing, CustomTypeDecl, DeclarationRef,
-    DirectValueType, EnumDecl, FunctionDecl, Native, RecordDecl, StreamDecl,
+    Bindings, CallbackDecl, CallbackId, ClassDecl, ConstantDecl, ConstantValueDecl, CustomTypeDecl,
+    DeclarationRef, EnumDecl, FunctionDecl, Native, RecordDecl, StreamDecl, SymbolId,
 };
 
 use crate::{
     bridge::{
         c::CBridge,
-        graalvm_static::{GraalVmStaticBridge, GraalVmStaticBridgeContract, plan_scalar_method},
+        graalvm_static::{
+            GraalVmStaticBridge, GraalVmStaticBridgeContract, render_c_shim, validate_method,
+        },
     },
     core::{
         BridgeCapability, BridgeLayer, CapabilityRequirements, CoverageMode, CoverageReport,
@@ -68,6 +72,7 @@ impl GraalVmJavaHost {
             self.host.package().to_string(),
             Self::NATIVE_CLASS,
             self.host.graalvm_source().clone(),
+            self.library.clone(),
         )?;
         Ok(Target::new(
             self.clone(),
@@ -95,40 +100,6 @@ impl GraalVmJavaHost {
     /// Returns the selected Java source and runtime release.
     pub const fn java_version(&self) -> JavaVersion {
         self.host.java_version()
-    }
-
-    fn validate_function(
-        &self,
-        declaration: &FunctionDecl<Native>,
-        bridge: &GraalVmStaticBridgeContract,
-        _context: &RenderContext<Native>,
-    ) -> std::result::Result<(), &'static str> {
-        let callable = declaration.callable();
-        if callable.execution().is_some() {
-            return Err("asynchronous functions are not supported yet");
-        }
-        if callable.error().is_some() {
-            return Err("fallible error returns are not supported yet");
-        }
-        for parameter in callable.params() {
-            if !matches!(
-                parameter.crossing(),
-                Crossing::Direct(DirectValueType::Primitive(_))
-            ) {
-                return Err("only direct primitive parameters are supported yet");
-            }
-        }
-        if let Some(returns) = callable.returns()
-            && !matches!(returns, Crossing::Direct(DirectValueType::Primitive(_)))
-        {
-            return Err("only direct primitive returns are supported yet");
-        }
-        let method = bridge
-            .jni()
-            .source_method(declaration.symbol().id())
-            .ok_or("native symbol has no static C bridge entry")?;
-        plan_scalar_method(method)?;
-        Ok(())
     }
 
     fn function_signature(
@@ -174,12 +145,120 @@ impl host::HostBackend for GraalVmJavaHost {
         context: &RenderContext<Self::Surface>,
     ) -> Result<CoverageReport> {
         let mut coverage = CoverageReport::new();
+        let mut symbol_labels: HashMap<SymbolId, DeclarationLabel> = HashMap::new();
+        let mut callback_labels: HashMap<CallbackId, DeclarationLabel> = HashMap::new();
         for declaration in bindings.decls() {
             let declaration_ref = DeclarationRef::from(declaration);
             let label = DeclarationLabel::from_ref(declaration_ref);
             match declaration_ref {
                 DeclarationRef::Function(function) => {
-                    if let Err(reason) = self.validate_function(function, bridge, context) {
+                    symbol_labels.insert(function.symbol().id(), label);
+                }
+                DeclarationRef::Record(record) => {
+                    for initializer in record.initializers() {
+                        symbol_labels.insert(initializer.symbol().id(), label.clone());
+                    }
+                    for method in record.methods() {
+                        symbol_labels.insert(method.target().id(), label.clone());
+                    }
+                }
+                DeclarationRef::Enum(enumeration) => {
+                    for initializer in enumeration.initializers() {
+                        symbol_labels.insert(initializer.symbol().id(), label.clone());
+                    }
+                    for method in enumeration.methods() {
+                        symbol_labels.insert(method.target().id(), label.clone());
+                    }
+                }
+                DeclarationRef::Class(class) => {
+                    symbol_labels.insert(class.release().id(), label.clone());
+                    for initializer in class.initializers() {
+                        symbol_labels.insert(initializer.symbol().id(), label.clone());
+                    }
+                    for method in class.methods() {
+                        symbol_labels.insert(method.target().id(), label.clone());
+                    }
+                }
+                DeclarationRef::Stream(stream) => {
+                    let protocol = stream.protocol();
+                    for symbol in [
+                        protocol.subscribe(),
+                        protocol.pop_batch(),
+                        protocol.wait(),
+                        protocol.poll(),
+                        protocol.unsubscribe(),
+                        protocol.free(),
+                    ] {
+                        symbol_labels.insert(symbol.id(), label.clone());
+                    }
+                }
+                DeclarationRef::Callback(callback) => {
+                    callback_labels.insert(callback.id(), label);
+                }
+                DeclarationRef::Constant(constant) => {
+                    if let ConstantValueDecl::Accessor { symbol, .. } = constant.value() {
+                        symbol_labels.insert(symbol.id(), label);
+                    }
+                }
+                DeclarationRef::CustomType(_) => {}
+            }
+        }
+
+        let complete = matches!(context.coverage_mode(), CoverageMode::Complete);
+        let contract_diagnostics = super::graalvm_codegen::collect_contract_unsupported(
+            bridge,
+            &self.library,
+            self.host.java_version(),
+        );
+        let contract_callback_ids: HashSet<CallbackId> = contract_diagnostics
+            .iter()
+            .filter_map(|unsupported| unsupported.callback_id)
+            .collect();
+        let mut handled_symbols: HashSet<SymbolId> = HashSet::new();
+        let mut failed_callbacks: HashSet<CallbackId> = HashSet::new();
+        for declaration in bindings.decls() {
+            let declaration_ref = DeclarationRef::from(declaration);
+            let label = DeclarationLabel::from_ref(declaration_ref);
+            match declaration_ref {
+                DeclarationRef::Function(function) => {
+                    let source_method = bridge.jni().source_method(function.symbol().id());
+                    let rendered = source_method
+                        .ok_or_else(|| "native symbol has no static C bridge entry".to_owned())
+                        .and_then(|_| {
+                            let native_owner =
+                                TypeIdentifier::known(Self::NATIVE_CLASS, self.host.java_version());
+                            Call::from_function(
+                                function,
+                                bridge,
+                                &native_owner,
+                                self.host.java_version(),
+                                context,
+                            )
+                            .map(|_| ())
+                            .map_err(|error| error.to_string())
+                        });
+                    if let Err(reason) = rendered {
+                        handled_symbols.insert(function.symbol().id());
+                        if complete {
+                            let signature = self.function_signature(function, bridge, context);
+                            coverage.push(UnsupportedDeclaration::new(
+                                label,
+                                format!(
+                                    "Rust symbol `{}`, Java `{}`: {reason}",
+                                    function.symbol().name().as_str(),
+                                    signature
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                    if let Some(method) = source_method
+                        && let Err(reason) = validate_method(method)
+                            .map_err(str::to_owned)
+                            .and_then(|_| {
+                                render_c_shim(&self.library, method).map_err(str::to_owned)
+                            })
+                    {
                         let signature = self.function_signature(function, bridge, context);
                         coverage.push(UnsupportedDeclaration::new(
                             label,
@@ -189,18 +268,93 @@ impl host::HostBackend for GraalVmJavaHost {
                                 signature
                             ),
                         ));
+                        handled_symbols.insert(function.symbol().id());
+                    }
+                }
+                DeclarationRef::Record(declaration) => {
+                    if complete
+                        && let Err(error) = self.host.render_record(declaration, bridge, context)
+                    {
+                        coverage.push(UnsupportedDeclaration::new(label, format!("{error}")));
+                    }
+                }
+                DeclarationRef::Enum(declaration) => {
+                    if complete
+                        && let Err(error) =
+                            self.host.render_enumeration(declaration, bridge, context)
+                    {
+                        coverage.push(UnsupportedDeclaration::new(label, format!("{error}")));
+                    }
+                }
+                DeclarationRef::Class(declaration) => {
+                    if complete
+                        && let Err(error) = self.host.render_class(declaration, bridge, context)
+                    {
+                        coverage.push(UnsupportedDeclaration::new(label, format!("{error}")));
+                    }
+                }
+                DeclarationRef::Callback(declaration) => {
+                    if let Err(error) = self.host.render_callback(declaration, bridge, context) {
+                        failed_callbacks.insert(declaration.id());
+                        if complete && !contract_callback_ids.contains(&declaration.id()) {
+                            coverage.push(UnsupportedDeclaration::new(label, format!("{error}")));
+                        }
+                    }
+                }
+                DeclarationRef::Stream(declaration) => {
+                    if complete && let Err(error) = self.host.render_stream(declaration) {
+                        coverage.push(UnsupportedDeclaration::new(label, format!("{error}")));
+                    }
+                }
+                DeclarationRef::Constant(declaration) => {
+                    if complete
+                        && let Err(error) = self.host.render_constant(declaration, bridge, context)
+                    {
+                        coverage.push(UnsupportedDeclaration::new(label, format!("{error}")));
                     }
                 }
                 DeclarationRef::CustomType(_) => {}
-                _ => coverage.push(UnsupportedDeclaration::new(
-                    label.clone(),
-                    format!(
-                        "Rust symbol (not applicable), Java `{}`: {} declarations are not supported yet by the Java GraalVM static backend",
-                        label.name(),
-                        label.kind()
-                    ),
-                )),
             }
+        }
+        for unsupported in contract_diagnostics {
+            if let Some(symbol) = unsupported.source_symbol
+                && handled_symbols.contains(&symbol)
+            {
+                continue;
+            }
+            if let Some(callback) = unsupported.callback_id
+                && !complete
+                && failed_callbacks.contains(&callback)
+            {
+                continue;
+            }
+            let label = unsupported
+                .source_symbol
+                .and_then(|symbol| symbol_labels.get(&symbol).cloned())
+                .or_else(|| {
+                    unsupported
+                        .callback_id
+                        .and_then(|callback| callback_labels.get(&callback).cloned())
+                })
+                .unwrap_or_else(|| {
+                    DeclarationLabel::new(
+                        "contract",
+                        &boltffi_binding::CanonicalName::single("static-bridge"),
+                    )
+                });
+            coverage.push(UnsupportedDeclaration::new(
+                label,
+                format!(
+                    "Rust symbol `{}`, Java `{}`: {}",
+                    unsupported.rust_symbol, unsupported.java_signature, unsupported.reason
+                ),
+            ));
+        }
+        if complete && !coverage.is_complete() {
+            let unsupported = &coverage.unsupported()[0];
+            return Err(unsupported
+                .declaration()
+                .coverage_error(Self::TARGET, unsupported.reason()));
         }
         if coverage.is_complete() {
             self.host.validate_signatures(bindings, bridge, context)?;
@@ -210,20 +364,20 @@ impl host::HostBackend for GraalVmJavaHost {
 
     fn record(
         &self,
-        _: &RecordDecl<Self::Surface>,
-        _: &Self::Bridge,
-        _: &RenderContext<Self::Surface>,
+        declaration: &RecordDecl<Self::Surface>,
+        bridge: &Self::Bridge,
+        context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        Ok(Emitted::primary(""))
+        self.host.render_record(declaration, bridge, context)
     }
 
     fn enumeration(
         &self,
-        _: &EnumDecl<Self::Surface>,
-        _: &Self::Bridge,
-        _: &RenderContext<Self::Surface>,
+        declaration: &EnumDecl<Self::Surface>,
+        bridge: &Self::Bridge,
+        context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        Ok(Emitted::primary(""))
+        self.host.render_enumeration(declaration, bridge, context)
     }
 
     fn function(
@@ -232,49 +386,43 @@ impl host::HostBackend for GraalVmJavaHost {
         bridge: &Self::Bridge,
         context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        if self
-            .validate_function(declaration, bridge, context)
-            .is_err()
-        {
-            return Ok(Emitted::primary(""));
-        }
         self.host.render_function(declaration, bridge, context)
     }
 
     fn class(
         &self,
-        _: &ClassDecl<Self::Surface>,
-        _: &Self::Bridge,
-        _: &RenderContext<Self::Surface>,
+        declaration: &ClassDecl<Self::Surface>,
+        bridge: &Self::Bridge,
+        context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        Ok(Emitted::primary(""))
+        self.host.render_class(declaration, bridge, context)
     }
 
     fn callback(
         &self,
-        _: &CallbackDecl<Self::Surface>,
-        _: &Self::Bridge,
-        _: &RenderContext<Self::Surface>,
+        declaration: &CallbackDecl<Self::Surface>,
+        bridge: &Self::Bridge,
+        context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        Ok(Emitted::primary(""))
+        self.host.render_callback(declaration, bridge, context)
     }
 
     fn stream(
         &self,
-        _: &StreamDecl<Self::Surface>,
+        declaration: &StreamDecl<Self::Surface>,
         _: &Self::Bridge,
         _: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        Ok(Emitted::primary(""))
+        self.host.render_stream(declaration)
     }
 
     fn constant(
         &self,
-        _: &ConstantDecl<Self::Surface>,
-        _: &Self::Bridge,
-        _: &RenderContext<Self::Surface>,
+        declaration: &ConstantDecl<Self::Surface>,
+        bridge: &Self::Bridge,
+        context: &RenderContext<Self::Surface>,
     ) -> Result<Emitted> {
-        Ok(Emitted::primary(""))
+        self.host.render_constant(declaration, bridge, context)
     }
 
     fn custom_type(

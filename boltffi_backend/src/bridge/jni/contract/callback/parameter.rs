@@ -25,6 +25,11 @@ impl CallbackParameter {
         TypeFragment::new("jlong")
     }
 
+    /// Returns the C callback-handle constructor for this callback.
+    pub fn create_handle(&self) -> &Identifier {
+        &self.create_handle
+    }
+
     /// Returns the expression passed to the C bridge function.
     pub fn c_argument(&self) -> Expression {
         Expression::call(

@@ -26,6 +26,11 @@ impl ScalarParameter {
         self.jni_type
     }
 
+    /// Returns the C ABI scalar type this parameter bridges to.
+    pub fn c_type(&self) -> &c::Type {
+        &self.c_type
+    }
+
     /// Returns the expression passed to the C bridge function.
     pub fn c_argument(&self) -> Result<Expression> {
         let value = Expression::identifier(self.name.clone());

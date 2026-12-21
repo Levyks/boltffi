@@ -1,0 +1,13 @@
+experimental = ["java.graalvm"]
+
+[package]
+name = "java_graalvm_async_fixture"
+
+[targets.java]
+package = "com.example.asyncfns"
+module_name = "AsyncFns"
+
+[targets.java.graalvm]
+enabled = true
+output = "generated/java"
+host_targets = ["current"]

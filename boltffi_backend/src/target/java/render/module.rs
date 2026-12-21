@@ -8,8 +8,8 @@ use boltffi_binding::{DeclarationRef, Native, Walk};
 
 use crate::{
     core::{
-        AuxChunk, Diagnostic, Error, FilePath, GeneratedFile, GeneratedOutput, HelperId,
-        ImportDirective, RenderContext, RenderedDeclaration, Result, TextChunk,
+        AuxChunk, Diagnostic, FilePath, GeneratedFile, GeneratedOutput, HelperId, ImportDirective,
+        RenderContext, RenderedDeclaration, Result, TextChunk,
     },
     target::java::bridge::{JavaBridge, JvmClassPath},
     target::java::{JavaFile, JavaHost, JavaPackage, runtime::Loader, syntax::TypeIdentifier},
@@ -41,10 +41,16 @@ struct GraalVmModuleTemplate<'module> {
     native_methods: Vec<MemberSource>,
     static_calls: Vec<MemberSource>,
     static_library: crate::target::java::syntax::StringLiteral,
+    static_support: MemberSource,
+    ensure_initialized: MemberSource,
     helpers: Vec<MemberSource>,
     async_api: Option<super::async_api::AsyncApi>,
     declarations: Vec<MemberSource>,
 }
+
+#[derive(AskamaTemplate)]
+#[template(path = "target/java/static_support.java", escape = "none")]
+struct StaticSupportTemplate;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct MemberSource(TextChunk);
@@ -185,36 +191,33 @@ impl<'host, 'bridge, 'decl> Module<'host, 'bridge, 'decl> {
             .iter()
             .any(|declaration| declaration.declaration().uses_result_codec());
         let async_api = super::async_api::AsyncApi::new(host, self.context.bindings())?;
-        let mut native_methods = Vec::new();
-        let mut static_calls = Vec::new();
-        for declaration in &self.declarations {
-            let DeclarationRef::Function(function) = declaration.declaration() else {
-                continue;
-            };
-            let Some(method) = self.bridge.source_method(function.symbol().id()) else {
-                continue;
-            };
-            let plan =
-                crate::bridge::graalvm_static::plan_scalar_method(method).map_err(|reason| {
-                    Error::UnsupportedTarget {
-                        target: "java-graalvm",
-                        shape: reason,
-                    }
-                })?;
-            let shim_name = plan.shim_name().as_str();
-            let native_method = super::native::Method::from_contract(method, host.java_version())?;
-            native_methods.push(MemberSource::rendered(
-                native_method.render_static_native_method(shim_name)?,
-            ));
-            static_calls.push(MemberSource::rendered(
-                native_method.render_static_call_declaration(shim_name)?,
-            ));
-        }
+        let generated = crate::target::java::graalvm_codegen::render_static_java(
+            library,
+            self.bridge,
+            host.java_version(),
+        )?;
+        let ensure_initialized = MemberSource::rendered(generated.ensure_initialized);
+        let mut native_methods = generated
+            .native_methods
+            .into_iter()
+            .map(MemberSource::rendered)
+            .collect::<Vec<_>>();
+        let static_calls = generated
+            .static_calls
+            .into_iter()
+            .map(MemberSource::rendered)
+            .collect::<Vec<_>>();
         let (mut chunks, mut declaration_files) = ModuleChunks::from_declarations(
             self.declarations,
             host.package(),
             host.java_version(),
         )?;
+        for forward in chunks.forwards.clone() {
+            let text = forward.as_str().trim_start();
+            if !text.starts_with("static native") {
+                native_methods.push(MemberSource(forward));
+            }
+        }
         closures
             .render(host.package(), host.java_version())?
             .into_iter()
@@ -235,6 +238,8 @@ impl<'host, 'bridge, 'decl> Module<'host, 'bridge, 'decl> {
             native_methods,
             static_calls,
             static_library: crate::target::java::syntax::StringLiteral::new(library),
+            static_support: MemberSource::rendered(StaticSupportTemplate.render()?),
+            ensure_initialized,
             helpers: chunks.helpers(),
             async_api,
             declarations: chunks.primary(),

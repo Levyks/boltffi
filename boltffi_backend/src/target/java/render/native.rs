@@ -351,9 +351,9 @@ impl Method {
 }
 
 impl Method {
-    /// Renders a `Native` owner method that lowers the JVM carriers to a
-    /// generated static C call.
-    pub fn render_static_native_method(&self, shim_name: &str) -> Result<String> {
+    /// Renders a `Native` owner method body while keeping the JVM-compatible
+    /// signature.
+    pub fn render_static_native_body(&self, body: &[String]) -> Result<String> {
         let parameters = self
             .parameters
             .as_slice()
@@ -361,91 +361,41 @@ impl Method {
             .map(|parameter| format!("{} {}", parameter.ty(), parameter.name()))
             .collect::<Vec<_>>()
             .join(", ");
-        let arguments = self
-            .parameters
-            .as_slice()
+        let body = body
             .iter()
-            .map(|parameter| match parameter.ty() {
-                Carrier::Primitive(Primitive::Boolean) => {
-                    format!("{} ? (byte) 1 : (byte) 0", parameter.name())
-                }
-                carrier if Self::static_shim_type(*carrier).is_ok() => parameter.name().to_string(),
-                _ => String::new(),
-            })
-            .collect::<Vec<_>>();
-        for parameter in self.parameters.as_slice() {
-            Self::static_shim_type(*parameter.ty())?;
-        }
-        let call = format!("StaticCalls.{shim_name}({})", arguments.join(", "));
-        let body = match &self.returns {
-            MethodReturn::Void => format!("{call};"),
-            MethodReturn::CheckedVoid => {
-                return Err(JavaHost::unsupported(
-                    "status-returning function for GraalVM static interop",
-                ));
-            }
-            MethodReturn::Value(Carrier::Primitive(Primitive::Boolean)) => {
-                format!("return {call} != 0;")
-            }
-            MethodReturn::Value(Carrier::Primitive(_)) => format!("return {call};"),
-            MethodReturn::Value(_) => {
-                return Err(JavaHost::unsupported(
-                    "non-scalar return for GraalVM static interop",
-                ));
-            }
-        };
+            .map(|line| format!("        {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         Ok(format!(
-            "    static {} {}({}) {{\n        {}\n    }}",
+            "    static {} {}({}) {{\n{}\n    }}",
             self.returns, self.name, parameters, body
         ))
     }
 
-    /// Renders one private `@CFunction` declaration for the static call class.
-    pub fn render_static_call_declaration(&self, shim_name: &str) -> Result<String> {
+    /// Formats this native owner method for generation diagnostics.
+    pub(crate) fn signature_for_diagnostic(&self) -> String {
         let parameters = self
             .parameters
             .as_slice()
             .iter()
-            .map(|parameter| {
-                Ok(format!(
-                    "{} {}",
-                    Self::static_shim_type(*parameter.ty())?,
-                    parameter.name()
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?
+            .map(|parameter| format!("{} {}", parameter.ty(), parameter.name()))
+            .collect::<Vec<_>>()
             .join(", ");
-        let returns = match &self.returns {
-            MethodReturn::Void => "void",
-            MethodReturn::CheckedVoid => {
-                return Err(JavaHost::unsupported(
-                    "status-returning function for GraalVM static interop",
-                ));
-            }
-            MethodReturn::Value(carrier) => Self::static_shim_type(*carrier)?,
-        };
-        Ok(format!(
-            "    @org.graalvm.nativeimage.c.function.CFunction(\"{shim_name}\") static native {returns} {shim_name}({parameters});"
-        ))
+        format!("{}({}) : {}", self.name, parameters, self.returns)
     }
 
-    fn static_shim_type(carrier: Carrier) -> Result<&'static str> {
-        match carrier {
-            Carrier::Primitive(Primitive::Boolean) | Carrier::Primitive(Primitive::Byte) => {
-                Ok("byte")
-            }
-            Carrier::Primitive(Primitive::Short) => Ok("short"),
-            Carrier::Primitive(Primitive::Int) => Ok("int"),
-            Carrier::Primitive(Primitive::Long) => Ok("long"),
-            Carrier::Primitive(Primitive::Float) => Ok("float"),
-            Carrier::Primitive(Primitive::Double) => Ok("double"),
-            Carrier::PrimitiveArray(_)
-            | Carrier::ByteArray
-            | Carrier::DirectBuffer
-            | Carrier::Throwable => Err(JavaHost::unsupported(
-                "non-scalar carrier for GraalVM static interop",
-            )),
-        }
+    /// Renders one private uniform `@CFunction` shim declaration.
+    pub fn render_static_uniform_declaration(name: &str) -> String {
+        format!(
+            "    @org.graalvm.nativeimage.c.function.CFunction(\"{name}\") static native void {name}(org.graalvm.nativeimage.c.type.CCharPointer args, org.graalvm.nativeimage.c.type.CCharPointer out);"
+        )
+    }
+
+    /// Renders one private typed `@CFunction` declaration.
+    pub fn render_static_typed_declaration(name: &str, parameters: &str) -> String {
+        format!(
+            "    @org.graalvm.nativeimage.c.function.CFunction(\"{name}\") static native void {name}({parameters});"
+        )
     }
 }
 

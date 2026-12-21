@@ -9,7 +9,7 @@ mod direct_vector;
 mod enumeration;
 mod identity;
 mod module;
-mod native;
+pub(crate) mod native;
 mod record;
 mod result;
 mod scalar_option;
