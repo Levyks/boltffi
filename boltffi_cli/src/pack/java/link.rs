@@ -735,7 +735,15 @@ pub(crate) fn build_jvm_native_library(
         .toolchain
         .configure_cargo_build(&mut command);
     if binding_expansion.is_some() {
-        command.arg("--lib");
+        if cargo_context.library.builds_staticlib() {
+            command
+                .arg("--message-format=json-render-diagnostics")
+                .arg("--lib")
+                .arg("--")
+                .arg("--print=native-static-libs");
+        } else {
+            command.arg("--lib");
+        }
     }
 
     if !run_command_streaming(&mut command, on_output.as_ref()) {
@@ -1422,6 +1430,16 @@ fn resolve_static_library_filename(cargo_context: &JvmCargoContext) -> Result<Op
                 .host_target
                 .static_library_filename(artifact_name),
         ));
+    }
+
+    if cargo_context
+        .rust_target_triple
+        .ends_with("-pc-windows-msvc")
+    {
+        return Ok(Some(format!("{artifact_name}.lib")));
+    }
+    if cargo_context.rust_target_triple.contains("windows-gnu") {
+        return Ok(Some(format!("lib{artifact_name}.a")));
     }
 
     let filenames = query_library_filenames(cargo_context)?;

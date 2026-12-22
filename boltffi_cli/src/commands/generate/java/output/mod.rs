@@ -27,10 +27,15 @@ pub struct Output {
 }
 
 impl Output {
+    #[cfg(test)]
     pub fn new(root: &Path, package: &str) -> Result<Self> {
+        Self::new_with_graalvm(root, package, true)
+    }
+
+    pub fn new_with_graalvm(root: &Path, package: &str, includes_graalvm: bool) -> Result<Self> {
         Ok(Self {
             root: root.to_path_buf(),
-            roots: ManagedRoots::new(package)?,
+            roots: ManagedRoots::new_with_graalvm(package, includes_graalvm)?,
         })
     }
 

@@ -29,8 +29,9 @@ pub(super) fn pack_all(
         options.experimental,
         "pack all",
     )?;
-    let prepared_java_pack = config
-        .should_process(Target::Java, options.experimental)
+    let java_enabled = config.should_process(Target::Java, options.experimental)
+        || config.should_process_java_graalvm(options.experimental);
+    let prepared_java_pack = java_enabled
         .then(|| {
             prepare_java_pack(
                 config,

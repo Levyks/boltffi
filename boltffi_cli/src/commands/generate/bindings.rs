@@ -419,7 +419,12 @@ fn write_java(
         });
     }
     print_coverage(target_name, &generated.output, deny_skipped)?;
-    JavaOutput::new(plan.output(), &config.java_package())?.write(generated.output)
+    JavaOutput::new_with_graalvm(
+        plan.output(),
+        &config.java_package(),
+        plan.platform().is_graalvm_static(),
+    )?
+    .write(generated.output)
 }
 
 fn generate_swift(config: &Config, options: &GenerateOptions) -> Result<()> {

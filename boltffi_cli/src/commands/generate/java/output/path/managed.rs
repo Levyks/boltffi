@@ -20,7 +20,7 @@ pub enum SourceKind {
 pub struct ManagedRoots {
     package: ManagedPath,
     jni: ManagedPath,
-    graalvm: ManagedPath,
+    graalvm: Option<ManagedPath>,
 }
 
 impl ManagedPath {
@@ -165,33 +165,41 @@ impl SourceKind {
 }
 
 impl ManagedRoots {
-    pub fn new(package: &str) -> Result<Self> {
+    pub fn new_with_graalvm(package: &str, includes_graalvm: bool) -> Result<Self> {
         Ok(Self {
             package: ManagedPath::from_path(Path::new(&package.replace('.', "/")))?,
             jni: ManagedPath::literal("jni"),
-            graalvm: ManagedPath::literal("graalvm"),
+            graalvm: includes_graalvm.then(|| ManagedPath::literal("graalvm")),
         })
     }
 
     pub fn accepts_output(&self, path: &ManagedPath) -> bool {
         (path.belongs_to(&self.package) && SourceKind::Java.accepts(path))
             || (path.belongs_to(&self.jni) && SourceKind::Jni.accepts(path))
-            || (path.belongs_to(&self.graalvm) && SourceKind::Jni.accepts(path))
+            || self
+                .graalvm
+                .as_ref()
+                .is_some_and(|graalvm| path.belongs_to(graalvm) && SourceKind::Jni.accepts(path))
     }
 
     pub fn sources(&self, directory: &Directory) -> Result<BTreeSet<ManagedPath>> {
         let mut sources = BTreeSet::new();
-        [
+        let mut roots = vec![
             (&self.package, SourceKind::Java),
             (&self.jni, SourceKind::Jni),
-            (&self.graalvm, SourceKind::Jni),
-        ]
-        .into_iter()
-        .try_for_each(|(path, kind)| directory.collect_sources(path, kind, &mut sources))?;
+        ];
+        if let Some(graalvm) = &self.graalvm {
+            roots.push((graalvm, SourceKind::Jni));
+        }
+        roots
+            .into_iter()
+            .try_for_each(|(path, kind)| directory.collect_sources(path, kind, &mut sources))?;
         Ok(sources)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &ManagedPath> {
-        [&self.package, &self.jni, &self.graalvm].into_iter()
+        [&self.package, &self.jni]
+            .into_iter()
+            .chain(self.graalvm.iter())
     }
 }

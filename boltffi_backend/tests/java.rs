@@ -4342,6 +4342,14 @@ fn graalvm_static_renders_async_rust_owned_callback_handles() {
 }
 
 #[test]
+fn graalvm_static_callback_error_capture_handles_broken_to_string() {
+    let output = render_graalvm(ENCODED_CALLBACKS);
+    let module = demo_source(&output, "Demo");
+    assert!(module.contains("catch (Throwable ignored)"));
+    assert!(module.contains("\"foreign callback failed\".getBytes"));
+}
+
+#[test]
 fn graalvm_static_public_api_matches_jvm_api_for_primitive_functions() {
     let Some(compiler) = JavaCompiler::discover() else {
         return;

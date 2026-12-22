@@ -1,3 +1,4 @@
+pub(crate) mod graalvm;
 pub(crate) mod link;
 pub(crate) mod outputs;
 pub(crate) mod plan;

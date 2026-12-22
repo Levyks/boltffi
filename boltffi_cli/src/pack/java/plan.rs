@@ -51,6 +51,11 @@ pub(crate) struct PreparedJvmPackaging {
 }
 
 pub(crate) struct JavaPackPlan {
+    jvm: Option<JvmJavaPackPlan>,
+    graalvm: Option<super::graalvm::GraalvmPackPlan>,
+}
+
+struct JvmJavaPackPlan {
     execution: PackExecutionOptions,
     packaging: PreparedJvmPackaging,
     expansion: BindingExpansion,
@@ -65,7 +70,7 @@ impl JvmCargoContext {
 }
 
 impl JvmPackagingTarget {
-    fn binding_generation(&self, expansion: &BindingExpansion) -> TargetGeneration {
+    pub(super) fn binding_generation(&self, expansion: &BindingExpansion) -> TargetGeneration {
         let cargo_context = &self.cargo_context;
         let cargo_args = self
             .cargo_context
@@ -104,41 +109,61 @@ pub(crate) fn pack_java(
     reporter: &Reporter,
 ) -> Result<()> {
     reporter.section("☕", "Packing Java");
-    let step = reporter.step("Validating JVM toolchains");
+    let step = reporter.step("Validating Java toolchains");
     let plan = prepare_java_pack(config, options)?;
     step.finish_success();
     execute_java_pack(config, plan, reporter)
 }
 
 pub(crate) fn prepare_java_pack(config: &Config, options: PackJavaOptions) -> Result<JavaPackPlan> {
-    if !config.is_java_jvm_enabled() {
+    if !config.is_java_jvm_enabled() && !config.is_java_graalvm_enabled() {
         return Err(CliError::CommandFailed {
-            command: "targets.java.jvm.enabled = false".to_string(),
+            command: "both targets.java.jvm.enabled and targets.java.graalvm.enabled are false"
+                .to_string(),
             status: None,
         });
     }
-    ensure_java_ir_regeneration(options.execution.regenerate)?;
-    ensure_java_no_build_supported(
-        config,
-        options.execution.no_build,
-        options.experimental,
-        "pack java",
-    )?;
-    let build_cargo_args =
-        resolve_build_cargo_args(config, TargetSection::Java, &options.execution.cargo_args);
-    let expansion = BindingExpansion::resolve(config, &build_cargo_args)?;
-    let packaging = prepare_java_packaging(
-        config,
-        options.execution.release,
-        &options.execution.cargo_args,
-        Some(&expansion),
-        "pack java",
-    )?;
-    Ok(JavaPackPlan {
-        execution: options.execution,
-        packaging,
-        expansion,
-    })
+    let jvm = if config.is_java_jvm_enabled() {
+        ensure_java_no_build_supported(
+            config,
+            options.execution.no_build,
+            options.experimental,
+            "pack java",
+        )?;
+        ensure_java_ir_regeneration(options.execution.regenerate)?;
+        let build_cargo_args =
+            resolve_build_cargo_args(config, TargetSection::Java, &options.execution.cargo_args);
+        let expansion = BindingExpansion::resolve(config, &build_cargo_args)?;
+        let packaging = prepare_java_packaging(
+            config,
+            options.execution.release,
+            &options.execution.cargo_args,
+            Some(&expansion),
+            "pack java",
+        )?;
+        Some(JvmJavaPackPlan {
+            execution: options.execution.clone(),
+            packaging,
+            expansion,
+        })
+    } else {
+        None
+    };
+    let graalvm = if config.is_java_graalvm_enabled() {
+        if config.should_process_java_graalvm(options.experimental) {
+            Some(super::graalvm::prepare_graalvm_pack(config, &options)?)
+        } else if !config.is_java_jvm_enabled() {
+            return Err(CliError::CommandFailed {
+                command: "java.graalvm is experimental, use --experimental flag or add \"java.graalvm\" to [experimental]".to_owned(),
+                status: None,
+            });
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(JavaPackPlan { jvm, graalvm })
 }
 
 pub(crate) fn pack_prepared_java(
@@ -151,7 +176,22 @@ pub(crate) fn pack_prepared_java(
 }
 
 fn execute_java_pack(config: &Config, plan: JavaPackPlan, reporter: &Reporter) -> Result<()> {
-    let JavaPackPlan {
+    if let Some(jvm_plan) = plan.jvm {
+        execute_jvm_java_pack(config, jvm_plan, reporter)?;
+    }
+    if let Some(graalvm_plan) = plan.graalvm {
+        super::graalvm::execute_graalvm_pack(config, graalvm_plan, reporter)?;
+    }
+    reporter.finish();
+    Ok(())
+}
+
+fn execute_jvm_java_pack(
+    config: &Config,
+    plan: JvmJavaPackPlan,
+    reporter: &Reporter,
+) -> Result<()> {
+    let JvmJavaPackPlan {
         execution,
         packaging:
             PreparedJvmPackaging {
@@ -221,7 +261,6 @@ fn execute_java_pack(config: &Config, plan: JavaPackPlan, reporter: &Reporter) -
         artifact_name,
     )?;
 
-    reporter.finish();
     Ok(())
 }
 
@@ -273,6 +312,52 @@ pub(crate) fn prepare_kmp_jvm_packaging(
         "pack kmp",
         Some(binding_expansion),
     )
+}
+
+pub(super) fn prepare_graalvm_packaging_matrix(
+    config: &Config,
+    release: bool,
+    cargo_args: &[String],
+    binding_expansion: &BindingExpansion,
+) -> Result<PreparedJvmPackaging> {
+    let build_cargo_args = resolve_build_cargo_args(config, TargetSection::Java, cargo_args);
+    if let Some(target_selector) = Cargo::current(&build_cargo_args)?.target_selector() {
+        return Err(CliError::CommandFailed {
+            command: format!(
+                "pack java resolves desktop targets from targets.java.graalvm.host_targets; remove cargo --target '{}'",
+                target_selector
+            ),
+            status: None,
+        });
+    }
+    let build_profile = crate::build::resolve_build_profile(release, &build_cargo_args);
+    let host_targets =
+        config
+            .java_graalvm_host_targets()
+            .map_err(|message| CliError::CommandFailed {
+                command: message,
+                status: None,
+            })?;
+    if host_targets.is_empty() {
+        return Err(CliError::CommandFailed {
+            command: "targets.java.graalvm.host_targets must be non-empty when provided"
+                .to_string(),
+            status: None,
+        });
+    }
+    let packaging_targets = resolve_jvm_packaging_targets(
+        config,
+        &build_cargo_args,
+        release,
+        build_profile,
+        &host_targets,
+        false,
+        Some(binding_expansion),
+    )?;
+    Ok(PreparedJvmPackaging {
+        host_targets,
+        packaging_targets,
+    })
 }
 
 pub(crate) fn prepare_android_kotlin_jvm_packaging(
@@ -345,7 +430,7 @@ pub(crate) fn ensure_java_no_build_supported(
     Ok(())
 }
 
-fn ensure_java_ir_regeneration(regenerate: bool) -> Result<()> {
+pub(super) fn ensure_java_ir_regeneration(regenerate: bool) -> Result<()> {
     if !regenerate {
         return Err(CliError::CommandFailed {
             command: "pack java requires regenerated bindings until generated Binding IR provenance can be validated; remove '--regenerate false'"

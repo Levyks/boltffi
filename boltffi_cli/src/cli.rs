@@ -162,6 +162,50 @@ pub enum Commands {
         target: PackTargetArg,
     },
 
+    #[command(
+        about = "Prepare an isolated Native Image classpath for a packaged GraalVM static variant",
+        long_about = "Prepare an isolated Native Image classpath for a packaged GraalVM static variant.\n\nReads the packaged manifest, verifies hashes/symbols, replaces the JVM binding artifact with the static variant, unpacks the matching target archive in a deterministic build directory, and writes native-image.args."
+    )]
+    JavaImageClasspath {
+        #[arg(long, value_name = "PATH", help = "Path to the packaged manifest.json")]
+        manifest: PathBuf,
+
+        #[arg(
+            long,
+            value_name = "DIR",
+            help = "Directory for isolated classes, unpacked archive, and generated args"
+        )]
+        output: PathBuf,
+
+        #[arg(
+            long = "classpath",
+            value_name = "PATH",
+            help = "JVM classpath entry (repeatable)"
+        )]
+        classpath: Vec<PathBuf>,
+
+        #[arg(
+            long = "classpath-file",
+            value_name = "PATH",
+            help = "File containing an OS-separated JVM classpath"
+        )]
+        classpath_file: Option<PathBuf>,
+
+        #[arg(
+            long = "static-variant",
+            value_name = "PATH",
+            help = "Override the static Java variant JAR path"
+        )]
+        static_variant: Option<PathBuf>,
+
+        #[arg(
+            long = "host-target",
+            value_name = "TARGET",
+            help = "Select a manifest target explicitly (defaults to the current host)"
+        )]
+        host_target: Option<String>,
+    },
+
     #[command(about = "Run check/build/generate/pack in order")]
     Release {
         #[arg(value_enum)]
@@ -337,7 +381,7 @@ pub(crate) enum PackTargetArg {
 
     #[command(
         about = "Build + package Java artifacts",
-        long_about = "Build + package Java artifacts.\n\nOutputs:\n  - Java bindings: {targets.java.jvm.output}\n"
+        long_about = "Build + package Java artifacts.\n\nOutputs:\n  - Java bindings: {targets.java.jvm.output}\n  - GraalVM static package: {targets.java.graalvm.output} (experimental)\n"
     )]
     Java {
         #[arg(long)]
@@ -345,6 +389,9 @@ pub(crate) enum PackTargetArg {
 
         #[arg(long)]
         no_build: bool,
+
+        #[arg(long, help = "Include experimental targets/features")]
+        experimental: bool,
     },
 
     #[command(
@@ -689,7 +736,11 @@ pub(crate) fn execute_command(
                     ),
                     require_npm_metadata: true,
                 }),
-                PackTargetArg::Java { release, no_build } => PackCommand::Java(PackJavaOptions {
+                PackTargetArg::Java {
+                    release,
+                    no_build,
+                    experimental,
+                } => PackCommand::Java(PackJavaOptions {
                     execution: pack_execution_options(
                         release,
                         regenerate,
@@ -697,7 +748,7 @@ pub(crate) fn execute_command(
                         deny_skipped,
                         cargo_args.clone(),
                     ),
-                    experimental: false,
+                    experimental,
                 }),
                 PackTargetArg::Python {
                     release,
@@ -785,6 +836,34 @@ pub(crate) fn execute_command(
                 }),
             };
             run_pack(&config, command, reporter)
+        }
+
+        Commands::JavaImageClasspath {
+            manifest,
+            output,
+            classpath,
+            classpath_file,
+            static_variant,
+            host_target,
+        } => {
+            let args_file = output.join("native-image.args");
+            let report = crate::pack::java::graalvm::prepare_image_classpath(
+                &crate::pack::java::graalvm::PrepareImageClasspathRequest {
+                    manifest_path: manifest,
+                    host_target,
+                    classpath,
+                    classpath_file,
+                    static_variant,
+                    output_directory: output,
+                },
+            )?;
+            reporter.section("?", "Prepared isolated Native Image classpath");
+            println!("target: {}", report.host_target);
+            println!("replaced JVM artifact: {}", report.replaced_jvm_artifact);
+            println!("static variant: {}", report.static_variant);
+            println!("unpacked archive: {}", report.unpacked_archive);
+            println!("args file: {}", args_file.display());
+            Ok(())
         }
 
         Commands::Release { platform } => {
@@ -2013,6 +2092,64 @@ enabled = true
                 },
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn cli_parses_pack_java_experimental_flag() {
+        let cli = Cli::try_parse_from(["boltffi", "pack", "java", "--experimental"])
+            .expect("cli parse should succeed");
+
+        assert!(matches!(
+            cli.command,
+            Commands::Pack {
+                target: PackTargetArg::Java {
+                    experimental: true,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn cli_parses_java_image_classpath_command() {
+        let cli = Cli::try_parse_from([
+            "boltffi",
+            "java-image-classpath",
+            "--manifest",
+            "pkg/manifest.json",
+            "--output",
+            "image",
+            "--classpath",
+            "a.jar",
+            "--classpath",
+            "classes",
+            "--classpath-file",
+            "classpath.txt",
+            "--static-variant",
+            "pkg/static/demo-graalvm.jar",
+            "--host-target",
+            "windows-x86_64",
+        ])
+        .expect("cli parse should succeed");
+
+        assert!(matches!(
+            cli.command,
+            Commands::JavaImageClasspath {
+                manifest,
+                output,
+                classpath,
+                classpath_file: Some(classpath_file),
+                static_variant: Some(static_variant),
+                host_target: Some(host_target),
+            } if manifest.as_path() == std::path::Path::new("pkg/manifest.json")
+                && output.as_path() == std::path::Path::new("image")
+                && classpath == vec![PathBuf::from("a.jar"), PathBuf::from("classes")]
+                && classpath_file.as_path() == std::path::Path::new("classpath.txt")
+                && static_variant.as_path()
+                    == std::path::Path::new("pkg/static/demo-graalvm.jar")
+                && host_target == "windows-x86_64"
         ));
     }
 

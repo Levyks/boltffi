@@ -1,0 +1,19 @@
+experimental = ["java.graalvm"]
+
+[package]
+name = "java_graalvm_example"
+
+[targets.java]
+package = "com.example.graalvm"
+module_name = "Example"
+min_version = 17
+
+[targets.java.jvm]
+enabled = true
+output = "generated/jvm"
+host_targets = ["current"]
+
+[targets.java.graalvm]
+enabled = true
+output = "generated/graalvm"
+host_targets = ["current"]

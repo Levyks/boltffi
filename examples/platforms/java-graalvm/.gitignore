@@ -1,0 +1,5 @@
+local-repo/
+rust/generated/
+rust/target/
+rust/jni_glue.*
+target/

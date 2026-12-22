@@ -447,9 +447,14 @@ fn render_callback_error_helper(buf_from_bytes: &str, callback_error_buf: &str) 
             byte[] bytes = ((BoltFfiErrorBufferException) error).bytes();
             return BoltFfiStatic.encodeBuffer(bytes, (data, length, out) -> StaticCalls.{buf_from_bytes}(data, length, out));
         }}
-        byte[] message = error == null
-            ? new byte[0]
-            : error.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] message;
+        try {{
+            message = error == null
+                ? new byte[0]
+                : error.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        }} catch (Throwable ignored) {{
+            message = "foreign callback failed".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        }}
         return BoltFfiStatic.encodeBuffer(message, (data, length, out) -> StaticCalls.{callback_error_buf}(data, length, out));
     }}"#
     )
