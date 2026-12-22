@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use object::read::archive::ArchiveFile;
@@ -720,35 +719,43 @@ pub(crate) fn combine_static_archive(request: CombineArchiveRequest<'_>) -> Resu
             .arg(&shim_object);
         run_tool(&mut command, "combine GraalVM static archives with libtool")?;
     } else {
-        let script_path = work_directory.join("boltffi_graalvm_ar.mri");
-        let script = format!(
-            "CREATE {}\nADDLIB {}\nADDMOD {}\nSAVE\nEND\n",
-            quote_mri(&request.output_archive.display().to_string()),
-            quote_mri(&request.rust_static_library.display().to_string()),
-            quote_mri(&shim_object.display().to_string())
-        );
-        std::fs::write(&script_path, script).map_err(|source| CliError::WriteFailed {
-            path: script_path.clone(),
-            source,
+        // Start from the Rust archive unchanged: rustc writes a complete symbol index
+        // for its toolchain objects, while adding the shim with GNU ar must read the
+        // ELF symbol tables directly. GNU ar otherwise auto-loads a host LLVM LTO
+        // plugin which may be older than the Rust toolchain and produce an incomplete
+        // index; selecting the ELF target avoids that plugin path.
+        std::fs::copy(request.rust_static_library, request.output_archive).map_err(|source| {
+            CliError::CopyFailed {
+                from: request.rust_static_library.to_path_buf(),
+                to: request.output_archive.to_path_buf(),
+                source,
+            }
         })?;
-        let ar = which::which("llvm-ar")
-            .or_else(|_| which::which("ar"))
+        let ar = which::which("ar")
+            .or_else(|_| which::which("llvm-ar"))
             .map_err(|_| CliError::CommandFailed {
                 command:
                     "no 'ar' or 'llvm-ar' tool found in PATH to combine GraalVM static archives"
                         .to_owned(),
                 status: None,
             })?;
-        let script_file =
-            std::fs::File::open(&script_path).map_err(|source| CliError::ReadFailed {
-                path: script_path.clone(),
-                source,
-            })?;
-        let mut command = std::process::Command::new(ar);
-        command.arg("-M").stdin(Stdio::from(script_file));
+        let gnu_ar = std::process::Command::new(&ar)
+            .arg("--version")
+            .output()
+            .ok()
+            .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains("GNU ar"));
+        let mut command = std::process::Command::new(&ar);
+        if gnu_ar {
+            if let Some(target) = gnu_ar_target(request.host_target) {
+                command.arg(format!("--target={target}"));
+            }
+            command.arg("rcsD");
+        } else {
+            command.arg("rcs");
+        }
+        command.arg(request.output_archive).arg(&shim_object);
         run_tool(&mut command, "combine GraalVM static archives with ar")?;
     }
-    let _ = request.host_target;
     // Remove any stale sidecar import library names produced by Linux/Windows tools.
     let _ = std::fs::remove_file(request.output_archive.with_extension("exp"));
     Ok(())
@@ -805,8 +812,17 @@ fn run_tool(command: &mut std::process::Command, action: &str) -> Result<()> {
     })
 }
 
-fn quote_mri(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+fn gnu_ar_target(host_target: JavaHostTarget) -> Option<&'static str> {
+    let host_target = if host_target == JavaHostTarget::Current {
+        JavaHostTarget::current()?
+    } else {
+        host_target
+    };
+    match host_target {
+        JavaHostTarget::LinuxX86_64 => Some("elf64-x86-64"),
+        JavaHostTarget::LinuxAarch64 => Some("elf64-littleaarch64"),
+        _ => None,
+    }
 }
 
 #[allow(dead_code)]
@@ -836,7 +852,10 @@ pub(crate) fn archive_artifact_for(
 
 #[cfg(test)]
 mod tests {
-    use super::{unpack_verified_zip, validate_archive_entry, write_deterministic_zip};
+    use super::{
+        gnu_ar_target, unpack_verified_zip, validate_archive_entry, write_deterministic_zip,
+    };
+    use crate::target::JavaHostTarget;
     use sha2::Digest;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -876,6 +895,19 @@ mod tests {
         unpack_verified_zip(&first_zip, &digest, bytes.len() as u64, &destination)
             .expect("reuse unpack");
         std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn selects_elf_target_for_gnu_ar_on_linux() {
+        assert_eq!(
+            gnu_ar_target(JavaHostTarget::LinuxX86_64),
+            Some("elf64-x86-64")
+        );
+        assert_eq!(
+            gnu_ar_target(JavaHostTarget::LinuxAarch64),
+            Some("elf64-littleaarch64")
+        );
+        assert_eq!(gnu_ar_target(JavaHostTarget::WindowsX86_64), None);
     }
 
     #[test]
