@@ -6,7 +6,7 @@ use crate::bridge::jni::{
     JvmMethodReturn, UpcallArgument, UpcallKind,
 };
 
-use super::support::{encode_scalar, sanitize_library, shim_prefix};
+use super::support::{c_carrier, encode_scalar, sanitize_library, shim_prefix};
 
 pub(crate) const UPCALL_OUT_WORDS: usize = 12;
 
@@ -127,7 +127,72 @@ pub(crate) fn render_upcalls(
     )];
     let mut definitions = vec![format!(
         r#"static void *{prefix}_isolate = NULL;
+static BOLTFFI_GRAALVM_THREAD_LOCAL int {prefix}_thread_exiting = 0;
+static BOLTFFI_GRAALVM_THREAD_LOCAL int {prefix}_thread_returning = 0;
 
+/* A Rust thread that calls back more than once stays attached until it exits.
+   Attaching costs microseconds, so doing it per callback would dominate every
+   call made from a worker thread. The first callback still detaches right away:
+   many threads only ever make one, and exit hooks run while the system holds
+   locks that other starting threads need. */
+static void {prefix}_detach_exiting_thread(void) {{
+    {prefix}_thread_exiting = 1;
+    void *thread = {get_thread}({prefix}_isolate);
+    if (thread != NULL) {{
+        {detach_thread}(thread);
+    }}
+}}
+
+#if defined(_WIN32)
+__declspec(dllimport) unsigned long __stdcall FlsAlloc(void(__stdcall *callback)(void *));
+__declspec(dllimport) int __stdcall FlsSetValue(unsigned long index, void *value);
+__declspec(dllimport) void *__stdcall GetModuleHandleA(const char *name);
+__declspec(dllimport) void *__stdcall GetProcAddress(void *module, const char *name);
+
+static unsigned long {prefix}_exit_key = 0xFFFFFFFFul;
+
+static void __stdcall {prefix}_thread_exit(void *attached) {{
+    /* Process shutdown runs this too, after other threads were killed while
+       possibly holding VM locks. There is nothing left to detach from then. */
+    typedef unsigned char(__stdcall * shutdown_query)(void);
+    void *ntdll = GetModuleHandleA("ntdll.dll");
+    shutdown_query shutting_down =
+        ntdll == NULL ? NULL : (shutdown_query)GetProcAddress(ntdll, "RtlDllShutdownInProgress");
+    if (attached != NULL && !(shutting_down != NULL && shutting_down())) {{
+        {prefix}_detach_exiting_thread();
+    }}
+}}
+
+static void {prefix}_create_exit_hook(void) {{
+    {prefix}_exit_key = FlsAlloc({prefix}_thread_exit);
+}}
+
+static int {prefix}_detach_at_exit(void) {{
+    return {prefix}_exit_key != 0xFFFFFFFFul && FlsSetValue({prefix}_exit_key, (void *)1);
+}}
+#else
+#include <pthread.h>
+
+static pthread_key_t {prefix}_exit_key;
+static int {prefix}_exit_key_ready = 0;
+
+static void {prefix}_thread_exit(void *attached) {{
+    (void)attached;
+    {prefix}_detach_exiting_thread();
+}}
+
+static void {prefix}_create_exit_hook(void) {{
+    {prefix}_exit_key_ready = pthread_key_create(&{prefix}_exit_key, {prefix}_thread_exit) == 0;
+}}
+
+static int {prefix}_detach_at_exit(void) {{
+    return {prefix}_exit_key_ready && pthread_setspecific({prefix}_exit_key, (void *)1) == 0;
+}}
+#endif
+
+/* `owned` is set when the caller must detach right after the callback: it is
+   the first one on this thread, the thread is already exiting, or no exit hook
+   could be installed. */
 static int {prefix}_enter_java(void **thread, int *owned) {{
     *owned = 0;
     if ({prefix}_isolate == NULL) {{
@@ -142,7 +207,8 @@ static int {prefix}_enter_java(void **thread, int *owned) {{
     if (*thread == NULL) {{
         return 0;
     }}
-    *owned = 1;
+    *owned = {prefix}_thread_exiting || !{prefix}_thread_returning || !{prefix}_detach_at_exit();
+    {prefix}_thread_returning = 1;
     return 1;
 }}
 
@@ -227,12 +293,9 @@ static uint64_t {prefix}_callback_handle_clone_token(uint64_t token) {{
     return {prefix}_callback_handle_new_owned(cloned);
 }}
 
-void {prefix}_buf_from_bytes(const uint8_t *data, int64_t len, uint64_t *out) {{
-    FfiBuf_u8 buf = boltffi_buf_from_bytes(data, (uintptr_t)len);
-    out[0] = (uint64_t)(uintptr_t)buf.ptr;
-    out[1] = (uint64_t)buf.len;
-    out[2] = (uint64_t)buf.cap;
-    out[3] = (uint64_t)buf.align;
+uint64_t *{prefix}_buf_alloc(int64_t len) {{
+    boltffi_graalvm_pack_buf(boltffi_graalvm_result, boltffi_buf_with_len((uintptr_t)len));
+    return boltffi_graalvm_result;
 }}
 
 void {prefix}_callback_error_buf(const uint8_t *data, int64_t len, uint64_t *out) {{
@@ -328,6 +391,7 @@ void {prefix}_callback_handle_release_shim(int64_t handle) {{
         r#"void {}(void *isolate) {{
     if ({prefix}_isolate == NULL) {{
         {prefix}_isolate = isolate;
+        {prefix}_create_exit_hook();
 {register_lines}    }}
 }}"#,
         init_shim_name(library)
@@ -490,6 +554,9 @@ fn recorded_out_declaration(returns: &JvmMethodReturn) -> String {
     match returns {
         JvmMethodReturn::Record { c_type } => {
             format!("uint64_t out[8 + ((sizeof({}) + 7) / 8)]", c_type)
+        }
+        JvmMethodReturn::Bytes { .. } => {
+            "uint64_t out[8 + BOLTFFI_GRAALVM_INLINE_BYTES / 8]".to_owned()
         }
         _ => format!("uint64_t out[{UPCALL_OUT_WORDS}]"),
     }
@@ -874,6 +941,14 @@ fn c_success_return(
         }
         JvmMethodReturn::Bytes { c_type } => {
             lines.push(format!("{c_type} __boltffi_result;"));
+            // Java writes small results into the block and leaves the alignment zero.
+            lines.push("if (out[4] == 0) {".to_owned());
+            lines.push("    __boltffi_result = boltffi_buf_from_bytes((const uint8_t *)(out + 8), (uintptr_t)out[2]);".to_owned());
+            lines.push(format!(
+                "    {}",
+                wrap_result_return("__boltffi_result", fallible)?
+            ));
+            lines.push("}".to_owned());
             lines.push("__boltffi_result.ptr = (uint8_t *)(uintptr_t)out[1];".to_owned());
             lines.push("__boltffi_result.len = (uintptr_t)out[2];".to_owned());
             lines.push("__boltffi_result.cap = (uintptr_t)out[3];".to_owned());
@@ -981,58 +1056,104 @@ pub(crate) fn render_callback_completion_shims(
     Ok(shims)
 }
 
-fn completion_payload_expression(
+/// C parameters carrying a completion payload, and the lines and expression
+/// that rebuild the payload from them.
+fn completion_payload(
     payload: &CallbackCompletionPayload,
-    word: usize,
-    lines: &mut Vec<String>,
-) -> std::result::Result<String, &'static str> {
+) -> std::result::Result<(Vec<String>, Vec<String>, String), &'static str> {
     let c_type = payload.c_type().to_string();
-    match payload.value() {
-        CallbackCompletionPayloadValue::Scalar(jni) => {
-            let expression = decode_word_to_c_type(&format!("args[{word}]"), &c_type, jni);
-            Ok(expression)
-        }
+    let decode = |name: &str, c_type: &str, jni: JniType| match jni {
+        JniType::Boolean => format!("(bool)({name} != 0)"),
+        _ => format!("({c_type}){name}"),
+    };
+    Ok(match payload.value() {
+        CallbackCompletionPayloadValue::Scalar(jni) => (
+            vec![format!("{} value", c_carrier(jni))],
+            Vec::new(),
+            decode("value", &c_type, jni),
+        ),
         CallbackCompletionPayloadValue::Option(_) => {
             let option = payload
                 .option()
                 .ok_or("option payload has no option array")?;
-            let variable = "__boltffi_payload_option".to_owned();
-            lines.push(format!("    {c_type} {variable} = {{0}};"));
-            lines.push(format!("    if (args[{word}] != 0) {{"));
-            lines.push(format!("        {variable}.is_some = true;"));
-            let value = decode_word_to_c_type(
-                &format!("args[{}]", word + 1),
+            let value = decode(
+                "value",
                 &option.value_type().to_string(),
                 option.element(),
             );
-            lines.push(format!("        {variable}.value = {value};"));
-            lines.push("    }".to_owned());
-            Ok(variable)
+            (
+                vec![
+                    "int32_t present".to_owned(),
+                    format!("{} value", c_carrier(option.element())),
+                ],
+                vec![
+                    format!("    {c_type} __boltffi_payload = {{0}};"),
+                    "    if (present != 0) {".to_owned(),
+                    "        __boltffi_payload.is_some = true;".to_owned(),
+                    format!("        __boltffi_payload.value = {value};"),
+                    "    }".to_owned(),
+                ],
+                "__boltffi_payload".to_owned(),
+            )
         }
-        CallbackCompletionPayloadValue::Bytes => {
-            let variable = "__boltffi_payload_bytes".to_owned();
-            lines.push(format!(
-                "    {c_type} {variable} = boltffi_buf_from_bytes((const uint8_t *)(uintptr_t)args[{word}], (uintptr_t)args[{}]);",
-                word + 1
-            ));
-            Ok(variable)
-        }
-        CallbackCompletionPayloadValue::Record => {
-            let variable = "__boltffi_payload_record".to_owned();
-            lines.push(format!("    {c_type} {variable} = {{0}};"));
-            lines.push(format!(
-                "    if (args[{word}] != 0 && args[{}] == sizeof({variable})) memcpy(&{variable}, (const void *)(uintptr_t)args[{word}], sizeof({variable}));",
-                word + 1
-            ));
-            Ok(variable)
-        }
+        CallbackCompletionPayloadValue::Bytes => (
+            vec!["int64_t data".to_owned(), "int64_t length".to_owned()],
+            vec![format!(
+                "    {c_type} __boltffi_payload = boltffi_buf_from_bytes((const uint8_t *)(uintptr_t)data, (uintptr_t)length);"
+            )],
+            "__boltffi_payload".to_owned(),
+        ),
+        CallbackCompletionPayloadValue::Record => (
+            vec!["int64_t data".to_owned(), "int64_t length".to_owned()],
+            vec![
+                format!("    {c_type} __boltffi_payload = {{0}};"),
+                "    if (data != 0 && (uint64_t)length == sizeof(__boltffi_payload)) memcpy(&__boltffi_payload, (const void *)(uintptr_t)data, sizeof(__boltffi_payload));".to_owned(),
+            ],
+            "__boltffi_payload".to_owned(),
+        ),
         CallbackCompletionPayloadValue::CallbackHandle => {
             let create = payload
                 .callback_handle_constructor()
                 .ok_or("callback handle payload has no constructor")?;
-            Ok(format!("{}((uint64_t)args[{word}])", create.as_str()))
+            (
+                vec!["int64_t value".to_owned()],
+                Vec::new(),
+                format!("{}((uint64_t)value)", create.as_str()),
+            )
         }
+    })
+}
+
+fn completion_signature(invoker: &CallbackCompletionInvoker) -> String {
+    match invoker.fallible() {
+        Some(fallible) => format!("void *, FfiStatus, {fallible}"),
+        None => match invoker.payload() {
+            Some(payload) => format!("void *, FfiStatus, {}", payload.c_type()),
+            None => "void *, FfiStatus".to_owned(),
+        },
     }
+}
+
+fn render_completion_shim(
+    invoker: &CallbackCompletionInvoker,
+    shim: &str,
+    parameters: Vec<String>,
+    body: Vec<String>,
+    status: u32,
+    value: Option<String>,
+) -> String {
+    let mut signature = vec!["int64_t callback".to_owned(), "int64_t context".to_owned()];
+    signature.extend(parameters);
+    let value = value.map(|value| format!(", {value}")).unwrap_or_default();
+    let body = body
+        .into_iter()
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    format!(
+        "void {shim}({}) {{\n    typedef void (*__boltffi_complete_type)({});\n{body}    ((__boltffi_complete_type)(uintptr_t)callback)((void *)(uintptr_t)context, (FfiStatus){{ .code = {status} }}{value});\n}}",
+        signature.join(", "),
+        completion_signature(invoker),
+    )
 }
 
 fn render_completion_success_shim(
@@ -1040,47 +1161,23 @@ fn render_completion_success_shim(
     invoker: &CallbackCompletionInvoker,
 ) -> std::result::Result<String, &'static str> {
     let shim = completion_shim_name(library, invoker.success_method().as_str());
-    let payload = invoker.payload();
-    let complete_args = match invoker.fallible() {
-        Some(fallible) => format!("void *, FfiStatus, {fallible}"),
-        None => match payload {
-            Some(payload) => format!("void *, FfiStatus, {}", payload.c_type()),
-            None => "void *, FfiStatus".to_owned(),
-        },
+    let (parameters, body, payload) = match invoker.payload() {
+        Some(payload) => {
+            let (parameters, body, expression) = completion_payload(payload)?;
+            (parameters, body, Some(expression))
+        }
+        None => (Vec::new(), Vec::new(), None),
     };
-    let mut lines = vec![
-        format!("void {shim}(const uint8_t *args_ptr, uint8_t *out_ptr) {{"),
-        "    const uint64_t *args = (const uint64_t *)args_ptr;".to_owned(),
-        "    (void)args;".to_owned(),
-        "    (void)out_ptr;".to_owned(),
-        format!("    typedef void (*__boltffi_complete_type)({complete_args});"),
-        "    __boltffi_complete_type __boltffi_complete = (__boltffi_complete_type)(uintptr_t)args[0];".to_owned(),
-    ];
-    if let Some(payload) = payload {
-        let mut payload_lines = Vec::new();
-        let expression = completion_payload_expression(payload, 2, &mut payload_lines)?;
-        lines.extend(payload_lines);
-        let value = match invoker.fallible() {
-            Some(fallible) => {
-                format!("({fallible}){{ .outcome = 0, .success = {expression} }}")
-            }
-            None => expression,
-        };
-        lines.push(format!(
-            "    __boltffi_complete((void *)(uintptr_t)args[1], (FfiStatus){{ .code = 0 }}, {value});"
-        ));
-    } else if let Some(fallible) = invoker.fallible() {
-        lines.push(format!(
-            "    __boltffi_complete((void *)(uintptr_t)args[1], (FfiStatus){{ .code = 0 }}, ({fallible}){{ .outcome = 0 }});"
-        ));
-    } else {
-        lines.push(
-            "    __boltffi_complete((void *)(uintptr_t)args[1], (FfiStatus){ .code = 0 });"
-                .to_owned(),
-        );
-    }
-    lines.push("}".to_owned());
-    Ok(lines.join("\n"))
+    let value = match (invoker.fallible(), payload) {
+        (Some(fallible), Some(payload)) => Some(format!(
+            "({fallible}){{ .outcome = 0, .success = {payload} }}"
+        )),
+        (Some(fallible), None) => Some(format!("({fallible}){{ .outcome = 0 }}")),
+        (None, payload) => payload,
+    };
+    Ok(render_completion_shim(
+        invoker, &shim, parameters, body, 0, value,
+    ))
 }
 
 fn render_completion_failure_shim(
@@ -1088,50 +1185,57 @@ fn render_completion_failure_shim(
     invoker: &CallbackCompletionInvoker,
 ) -> std::result::Result<String, &'static str> {
     let shim = completion_shim_name(library, invoker.failure_method().as_str());
-    let complete_args = match invoker.fallible() {
-        Some(fallible) => format!("void *, FfiStatus, {fallible}"),
-        None => match invoker.payload() {
-            Some(payload) => format!("void *, FfiStatus, {}", payload.c_type()),
-            None => "void *, FfiStatus".to_owned(),
-        },
-    };
-    let mut lines = vec![
-        format!("void {shim}(const uint8_t *args_ptr, uint8_t *out_ptr) {{"),
-        "    const uint64_t *args = (const uint64_t *)args_ptr;".to_owned(),
-        "    (void)args;".to_owned(),
-        "    (void)out_ptr;".to_owned(),
-        format!("    typedef void (*__boltffi_complete_type)({complete_args});"),
-        "    __boltffi_complete_type __boltffi_complete = (__boltffi_complete_type)(uintptr_t)args[0];".to_owned(),
-        "    FfiBuf_u8 __boltffi_error;".to_owned(),
-        "    __boltffi_error.ptr = (uint8_t *)(uintptr_t)args[2];".to_owned(),
-        "    __boltffi_error.len = (uintptr_t)args[3];".to_owned(),
-        "    __boltffi_error.cap = (uintptr_t)args[4];".to_owned(),
-        "    __boltffi_error.align = (uintptr_t)args[5];".to_owned(),
-    ];
-    if let Some(fallible) = invoker.fallible() {
-        lines.push(format!(
-            "    __boltffi_complete((void *)(uintptr_t)args[1], (FfiStatus){{ .code = 0 }}, ({fallible}){{ .outcome = 1, .error = __boltffi_error }});"
+    if !completion_failure_carries_error(invoker) {
+        let (body, value) = match invoker.payload() {
+            Some(payload) => (
+                vec![format!(
+                    "    {} __boltffi_failed = {{0}};",
+                    payload.c_type()
+                )],
+                Some("__boltffi_failed".to_owned()),
+            ),
+            None => (Vec::new(), None),
+        };
+        return Ok(render_completion_shim(
+            invoker,
+            &shim,
+            Vec::new(),
+            body,
+            1,
+            value,
         ));
-    } else if let Some(payload) = invoker.payload() {
-        if payload.is_bytes() {
-            lines.push(
-                "    __boltffi_complete((void *)(uintptr_t)args[1], (FfiStatus){ .code = 1 }, __boltffi_error);"
-                    .to_owned(),
-            );
-        } else {
-            let c_type = payload.c_type().to_string();
-            lines.push(format!("    {c_type} __boltffi_failed = {{0}};"));
-            lines.push(
-                "    __boltffi_complete((void *)(uintptr_t)args[1], (FfiStatus){ .code = 1 }, __boltffi_failed);"
-                    .to_owned(),
-            );
-        }
-    } else {
-        lines.push(
-            "    __boltffi_complete((void *)(uintptr_t)args[1], (FfiStatus){ .code = 1 });"
-                .to_owned(),
-        );
     }
-    lines.push("}".to_owned());
-    Ok(lines.join("\n"))
+    let parameters = ["pointer", "length", "capacity", "align"]
+        .map(|name| format!("int64_t {name}"))
+        .to_vec();
+    let body = vec![
+        "    FfiBuf_u8 __boltffi_error;".to_owned(),
+        "    __boltffi_error.ptr = (uint8_t *)(uintptr_t)pointer;".to_owned(),
+        "    __boltffi_error.len = (uintptr_t)length;".to_owned(),
+        "    __boltffi_error.cap = (uintptr_t)capacity;".to_owned(),
+        "    __boltffi_error.align = (uintptr_t)align;".to_owned(),
+    ];
+    let (status, value) = match invoker.fallible() {
+        Some(fallible) => (
+            0,
+            format!("({fallible}){{ .outcome = 1, .error = __boltffi_error }}"),
+        ),
+        None => (1, "__boltffi_error".to_owned()),
+    };
+    Ok(render_completion_shim(
+        invoker,
+        &shim,
+        parameters,
+        body,
+        status,
+        Some(value),
+    ))
+}
+
+/// Whether a failed completion hands an encoded error buffer to Rust.
+pub(crate) fn completion_failure_carries_error(invoker: &CallbackCompletionInvoker) -> bool {
+    invoker.fallible().is_some()
+        || invoker
+            .payload()
+            .is_some_and(CallbackCompletionPayload::is_bytes)
 }

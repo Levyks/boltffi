@@ -32,16 +32,16 @@ use crate::{
 };
 
 pub(crate) use support::{
-    ERROR_CAPACITY, ERROR_INVALID_CALLBACK, ERROR_STREAM_OVERFLOW, OUT_WORDS,
-    callback_handle_method_shim_name, free_buf_shim_name, method_args_words, parameter_words,
+    ERROR_INVALID_CALLBACK, INLINE_BUFFER_BYTES, INLINE_RECORD_BYTES, RESULT_HEADER_WORDS,
+    ShimReturn, callback_handle_method_shim_name, free_buf_shim_name,
     render_c_callback_handle_shim, render_c_direct_batch, render_c_shim, shim_name, shim_prefix,
     stream_batch_shim_name, validate_method,
 };
 pub(crate) use upcall::{
     builtin_entry_name, callback_entry_name, callback_handle_clone_shim_name,
     callback_handle_completion_entry_name, callback_handle_release_shim_name, closure_entry_name,
-    completion_shim_name, continuation_entry_name, init_shim_name,
-    validate_callback_completion_invoker, validate_callback_handle_completion,
+    completion_failure_carries_error, completion_shim_name, continuation_entry_name,
+    init_shim_name, validate_callback_completion_invoker, validate_callback_handle_completion,
     validate_callback_method, validate_closure_registration,
 };
 
@@ -49,7 +49,7 @@ pub(crate) use upcall::{
 #[template(path = "bridge/graalvm_static/shims.c", escape = "none")]
 struct ShimsTemplate<'shim> {
     header: &'shim str,
-    prelude: &'shim str,
+    prelude: String,
     shims: Vec<String>,
 }
 

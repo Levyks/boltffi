@@ -57,7 +57,18 @@ pub trait JavaBridge {
 
     /// Returns generated closure registrations.
     fn closures(&self) -> &[ClosureRegistration];
+
+    /// Whether the native owner can lend result buffers for decoding in place.
+    ///
+    /// Such an owner has a [`BORROWED_RESULT_SUFFIX`] sibling, returning
+    /// `BoltFfiBuffer`, for every method that returns encoded bytes.
+    fn lends_results(&self) -> bool {
+        false
+    }
 }
+
+/// Names the native method variant that lends its result buffer.
+pub const BORROWED_RESULT_SUFFIX: &str = "__borrowed";
 
 impl JavaBridge for JniBridgeContract {
     fn class(&self) -> &JvmClassPath {
@@ -150,6 +161,10 @@ impl JavaBridge for GraalVmStaticBridgeContract {
 
     fn callback_completions(&self) -> &[CallbackCompletionInvoker] {
         self.jni().callback_completions()
+    }
+
+    fn lends_results(&self) -> bool {
+        true
     }
 
     fn closures(&self) -> &[ClosureRegistration] {

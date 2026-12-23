@@ -104,13 +104,11 @@ fn generates_primitive_graalvm_java_variant_deterministically() {
     let shim = String::from_utf8(first_shim.clone()).expect("shim is UTF-8");
     assert!(shim.starts_with("#include \"boltffi.h\"\n"));
     assert!(shim.contains(
-        "void boltffi_graalvm_java_graalvm_primitives_fixture_shim_boltffi_function_31java_graalvm_primitives_fixture7add_i32(const uint8_t *args_ptr, uint8_t *out_ptr)"
+        "int32_t boltffi_graalvm_java_graalvm_primitives_fixture_shim_boltffi_function_31java_graalvm_primitives_fixture7add_i32(int32_t "
     ));
     assert!(shim.contains(
-        "void boltffi_graalvm_java_graalvm_primitives_fixture_shim_boltffi_function_31java_graalvm_primitives_fixture9echo_bool(const uint8_t *args_ptr, uint8_t *out_ptr)"
+        "int32_t boltffi_graalvm_java_graalvm_primitives_fixture_shim_boltffi_function_31java_graalvm_primitives_fixture9echo_bool(int32_t "
     ));
-    assert!(shim.contains("int32_t left = (int32_t)(args[0]);"));
-    assert!(shim.contains("int32_t right = (int32_t)(args[1]);"));
     assert!(
         shim.contains("boltffi_function_31java_graalvm_primitives_fixture7add_i32(left, right);")
     );

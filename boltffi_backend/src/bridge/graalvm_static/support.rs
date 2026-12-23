@@ -1,23 +1,29 @@
 //! Static C interop lowering for the GraalVM Java variant.
 //!
-//! Downcalls use a uniform two-pointer ABI (`args`, `out`) between the generated
-//! Java wrapper and the generated C shim. Java passes machine words through a
-//! pinned `long[]`; the C shim unpacks typed values, calls the exported C ABI,
-//! and writes a fixed result block back.
+//! Every downcall gets one typed C shim. Arguments travel in registers, and the
+//! result uses the cheapest channel its shape allows (see [`ShimReturn`]):
+//!
+//! - a plain value, handle or `void` returns directly;
+//! - a bare status returns its code;
+//! - everything else fills a thread-local block of result words and returns its
+//!   address, so Java neither allocates nor pins memory to receive a result.
+//!
+//! The result block is written only after the Rust call finishes, so nested
+//! callbacks cannot clobber the results of an outer call. Java reads the words
+//! before doing anything else. A Java stack block (`StackValue`) is not an
+//! option here: Native Image rejects it on virtual threads.
 
 use crate::bridge::{
     c::{self, Type, TypeFragment},
     jni::{JniType, NativeMethod, NativeParameter, NativeParameterKind, NativeReturn},
 };
 
-/// Number of 64-bit words in the result block written by every shim.
-pub(crate) const OUT_WORDS: usize = 8;
+/// Header words of the thread-local result block: outcome plus one packed buffer.
+pub(crate) const RESULT_HEADER_WORDS: usize = 8;
 
-/// Result code used when a shim rejects a direct-buffer record capacity.
-pub(crate) const ERROR_CAPACITY: u64 = 0x1001;
-
-/// Result code used when a direct stream batch returns more items than requested.
-pub(crate) const ERROR_STREAM_OVERFLOW: u64 = 0x1003;
+/// Largest direct record returned inline after the result header. Larger ones
+/// travel through an owned buffer.
+pub(crate) const INLINE_RECORD_BYTES: u64 = 1024;
 
 /// Returns the static shim name for a direct stream batch function.
 pub(crate) fn stream_batch_shim_name(library: &str, c_name: &str) -> String {
@@ -33,25 +39,25 @@ pub(crate) fn render_c_direct_batch(
     let function = method.c_function().name();
     let subscription = method.subscription_type().to_string();
     Ok(format!(
-        r#"void {shim}(const uint8_t *args_ptr, uint8_t *out_ptr) {{
-    const uint64_t *args = (const uint64_t *)args_ptr;
-    uint64_t *out = (uint64_t *)out_ptr;
-    for (int boltffi_i = 0; boltffi_i < {OUT_WORDS}; ++boltffi_i) out[boltffi_i] = 0;
-    uintptr_t __boltffi_capacity = (uintptr_t)args[1];
-    uintptr_t __boltffi_count = (uintptr_t){function}(({subscription})args[0], boltffi_span_mut((uint8_t *)(uintptr_t)args[2], __boltffi_capacity));
-    out[1] = (uint64_t)__boltffi_count;
-    if (__boltffi_count > __boltffi_capacity) {{
-        out[0] = UINT64_C({ERROR_STREAM_OVERFLOW});
-    }}
+        r#"int64_t {shim}(int64_t subscription, int64_t buffer, int64_t capacity) {{
+    return (int64_t){function}(({subscription})subscription, boltffi_span_mut((uint8_t *)(uintptr_t)buffer, (uintptr_t)capacity));
 }}"#
     ))
 }
 
+/// Largest encoded value copied through a C block instead of a Rust buffer.
+pub(crate) const INLINE_BUFFER_BYTES: u64 = 256;
+
 /// Returns the generated C helper preamble shared by all static shims.
-pub(crate) fn c_prelude() -> &'static str {
+pub(crate) fn c_prelude() -> String {
     // Helper definitions shared by downcall and upcall shims.
-    r#"#include <stdlib.h>
-#include <string.h>
+    let words = RESULT_HEADER_WORDS as u64 + INLINE_RECORD_BYTES / 8;
+    format!(
+        "#include <stdlib.h>\n#include <string.h>\n\n#if defined(_MSC_VER)\n#define BOLTFFI_GRAALVM_THREAD_LOCAL __declspec(thread)\n#else\n#define BOLTFFI_GRAALVM_THREAD_LOCAL __thread\n#endif\n\n#define BOLTFFI_GRAALVM_INLINE_BYTES {INLINE_BUFFER_BYTES}\nstatic BOLTFFI_GRAALVM_THREAD_LOCAL uint64_t boltffi_graalvm_result[{words}];\n{C_HELPERS}"
+    )
+}
+
+const C_HELPERS: &str = r#"
 
 static float boltffi_graalvm_f32_bits(uint64_t bits) {
     uint32_t raw = (uint32_t)bits;
@@ -84,8 +90,40 @@ static void boltffi_graalvm_pack_buf(uint64_t *out, FfiBuf_u8 buf) {
     out[3] = (uint64_t)buf.cap;
     out[4] = (uint64_t)buf.align;
 }
-"#
+
+/* Small results are copied into the block and freed here, which saves Java a
+   second native call. A zero capacity tells Java there is nothing to free.
+   Measured slower than the second call on Windows, so it is off there. */
+#if defined(_WIN32)
+#define BOLTFFI_GRAALVM_COPIED_RESULT_BYTES 0
+#else
+#define BOLTFFI_GRAALVM_COPIED_RESULT_BYTES BOLTFFI_GRAALVM_INLINE_BYTES
+#endif
+static void boltffi_graalvm_lend_buf(uint64_t *out, FfiBuf_u8 buf) {
+    if (buf.len == 0 || buf.len > BOLTFFI_GRAALVM_COPIED_RESULT_BYTES) {
+        boltffi_graalvm_pack_buf(out, buf);
+        return;
+    }
+    memcpy(out + 8, buf.ptr, buf.len);
+    out[1] = (uint64_t)(uintptr_t)(out + 8);
+    out[2] = (uint64_t)buf.len;
+    out[3] = 0;
+    out[4] = 1;
+    boltffi_free_buf(buf);
 }
+
+static void boltffi_graalvm_pack_record(uint64_t *out, const void *record, size_t size) {
+    if (size <= sizeof(boltffi_graalvm_result) - 8 * sizeof(uint64_t)) {
+        memcpy(out + 8, record, size);
+    } else {
+        boltffi_graalvm_pack_buf(out, boltffi_buf_from_bytes((const uint8_t *)record, size));
+    }
+}
+
+static void boltffi_graalvm_discard_buf(FfiBuf_u8 buf) {
+    if (buf.ptr != NULL) boltffi_free_buf(buf);
+}
+"#;
 
 pub(crate) fn sanitize_library(library: &str) -> String {
     let mut result = String::with_capacity(library.len());
@@ -113,27 +151,57 @@ pub(crate) fn free_buf_shim_name(library: &str) -> String {
     format!("{}_free_buf", shim_prefix(library))
 }
 
-/// Returns how many argument words a parameter consumes.
-pub(crate) fn parameter_words(parameter: &NativeParameter) -> usize {
-    match parameter.kind() {
-        NativeParameterKind::Scalar(_)
-        | NativeParameterKind::Callback(_)
-        | NativeParameterKind::Closure(_)
-        | NativeParameterKind::Continuation(_) => 1,
-        NativeParameterKind::Option(_)
-        | NativeParameterKind::Bytes(_)
-        | NativeParameterKind::DirectVector(_)
-        | NativeParameterKind::Record(_) => 2,
+/// How a downcall shim hands its result back to Java.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ShimReturn {
+    /// Nothing can fail and nothing is returned.
+    Void,
+    /// The value itself, in a register.
+    Value(JniType),
+    /// A status code in a register, zero on success.
+    Code,
+    /// The address of the thread-local result block. Word 0 is the outcome.
+    Words,
+}
+
+impl ShimReturn {
+    /// Selects the channel for `returns`. `checked` says the call can also
+    /// fail through a status separate from its declared result.
+    pub(crate) fn select(returns: &NativeReturn, checked: bool) -> Self {
+        match returns {
+            NativeReturn::Void | NativeReturn::Deferred(_) if checked => Self::Code,
+            NativeReturn::Void | NativeReturn::Deferred(_) => Self::Void,
+            NativeReturn::Status => Self::Code,
+            NativeReturn::Value(scalar) if !checked => Self::Value(scalar.jni_type()),
+            NativeReturn::Callback(_) if !checked => Self::Value(JniType::Long),
+            _ => Self::Words,
+        }
+    }
+
+    /// Selects the channel for one native method.
+    pub(crate) fn for_method(method: &NativeMethod) -> Self {
+        Self::select(method.returns(), method.checks_completion_status())
+    }
+
+    fn c_type(self) -> &'static str {
+        match self {
+            Self::Void => "void",
+            Self::Value(jni) => c_carrier(jni),
+            Self::Code => "int32_t",
+            Self::Words => "uint64_t *",
+        }
     }
 }
 
-/// Returns the number of argument words a native method needs.
-pub(crate) fn method_args_words(method: &NativeMethod) -> usize {
-    method
-        .parameters()
-        .iter()
-        .map(parameter_words)
-        .sum::<usize>()
+/// Returns the C register type carrying one Java primitive. Narrow integers
+/// widen to 32 bits because C ABIs disagree on who extends the upper bits.
+pub(crate) fn c_carrier(jni: JniType) -> &'static str {
+    match jni {
+        JniType::Boolean | JniType::Byte | JniType::Short | JniType::Int => "int32_t",
+        JniType::Long => "int64_t",
+        JniType::Float => "float",
+        JniType::Double => "double",
+    }
 }
 
 /// Validates that a native method is inside the static bridge subset.
@@ -213,31 +281,6 @@ pub(crate) fn encode_scalar(expr: &str, jni: JniType) -> String {
     }
 }
 
-fn decode_scalar_word_to_local(word: &str, jni: JniType, local_type: &str) -> String {
-    match jni {
-        JniType::Boolean => format!("(bool)(({word}) != 0)"),
-        JniType::Float => format!("({local_type})boltffi_graalvm_f32_bits((uint32_t)({word}))"),
-        JniType::Double => format!("({local_type})boltffi_graalvm_f64_bits({word})"),
-        JniType::Byte | JniType::Short | JniType::Int | JniType::Long => {
-            format!("({local_type})({word})")
-        }
-    }
-}
-
-fn decode_scalar_word_for_type(word: &str, value_type: &str, jni: JniType) -> String {
-    let local = match jni {
-        JniType::Boolean => "bool".to_owned(),
-        JniType::Byte => "int8_t".to_owned(),
-        JniType::Short => "int16_t".to_owned(),
-        JniType::Int => "int32_t".to_owned(),
-        JniType::Long => "int64_t".to_owned(),
-        JniType::Float => "float".to_owned(),
-        JniType::Double => "double".to_owned(),
-    };
-    let decoded = decode_scalar_word_to_local(word, jni, &local);
-    format!("({value_type})({decoded})")
-}
-
 pub(crate) fn render_c_shim(library: &str, method: &NativeMethod) -> Result<String, &'static str> {
     validate_method(method)?;
     let shim = shim_name(library, method.c_function().name());
@@ -260,8 +303,8 @@ pub(crate) fn render_c_shim(library: &str, method: &NativeMethod) -> Result<Stri
     render_shim_core(
         &shim,
         &prefix,
+        Vec::new(),
         method.parameters(),
-        0,
         method.returns(),
         method.checks_completion_status(),
         has_status_out,
@@ -297,30 +340,36 @@ pub(crate) fn render_c_callback_handle_shim(
     let shim = callback_handle_method_shim_name(library, method.method().as_str());
     let vtable_type = method.vtable_type().as_str();
     let slot = method.slot().as_str();
+    let channel = ShimReturn::select(method.returns(), true);
+    let rejected = match channel {
+        ShimReturn::Code => format!("return (int32_t){ERROR_INVALID_CALLBACK};"),
+        _ => format!(
+            "boltffi_graalvm_result[0] = UINT64_C({ERROR_INVALID_CALLBACK}); return boltffi_graalvm_result;"
+        ),
+    };
     let prelude = vec![
         format!(
-            "    BoltFFICallbackHandle *__boltffi_callback = {prefix}_callback_handle_ref(args[0]);"
+            "    BoltFFICallbackHandle *__boltffi_callback = {prefix}_callback_handle_ref((uint64_t)__boltffi_handle);"
         ),
         format!(
             "    const {vtable_type} *__boltffi_vtable = __boltffi_callback == NULL ? NULL : (const {vtable_type} *)__boltffi_callback->vtable;"
         ),
         format!(
-            "    if (__boltffi_callback == NULL || __boltffi_callback->handle == 0 || __boltffi_vtable == NULL || __boltffi_vtable->{slot} == NULL) {{ out[0] = UINT64_C({ERROR_INVALID_CALLBACK}); return; }}"
+            "    if (__boltffi_callback == NULL || __boltffi_callback->handle == 0 || __boltffi_vtable == NULL || __boltffi_vtable->{slot} == NULL) {{ {rejected} }}"
         ),
     ];
-    let completion_word = 1 + method
-        .parameters()
-        .iter()
-        .map(parameter_words)
-        .sum::<usize>();
     let completion = method.completion().cloned();
+    let mut leading = vec!["int64_t __boltffi_handle".to_owned()];
+    if completion.is_some() {
+        leading.push("int64_t __boltffi_completion".to_owned());
+    }
     render_shim_core(
         &shim,
         &prefix,
+        leading,
         method.parameters(),
-        1,
         method.returns(),
-        false,
+        true,
         false,
         &prelude,
         None,
@@ -330,7 +379,7 @@ pub(crate) fn render_c_callback_handle_shim(
             arguments.extend(decoded.iter().cloned());
             if let Some(completion) = &completion {
                 arguments.push(completion.function().as_str().to_owned());
-                arguments.push(format!("(void *)(uintptr_t)args[{completion_word}]"));
+                arguments.push("(void *)(uintptr_t)__boltffi_completion".to_owned());
             }
             format!("__boltffi_vtable->{slot}({})", arguments.join(", "))
         },
@@ -341,25 +390,17 @@ pub(crate) fn render_c_callback_handle_shim(
 fn render_shim_core(
     shim: &str,
     prefix: &str,
+    mut signature: Vec<String>,
     parameters: &[NativeParameter],
-    start_word: usize,
     returns: &NativeReturn,
-    checks_completion_status: bool,
+    checked: bool,
     has_status_out: bool,
     prelude: &[String],
     value_declaration: Option<&str>,
     call_builder: impl FnOnce(&[String]) -> String,
 ) -> Result<String, &'static str> {
+    let channel = ShimReturn::select(returns, checked);
     let mut lines = Vec::new();
-    lines.push(format!(
-        "void {shim}(const uint8_t *args_ptr, uint8_t *out_ptr) {{"
-    ));
-    lines.push("    const uint64_t *args = (const uint64_t *)args_ptr;".to_owned());
-    lines.push("    uint64_t *out = (uint64_t *)out_ptr;".to_owned());
-    lines.push(format!(
-        "    for (int boltffi_i = 0; boltffi_i < {OUT_WORDS}; ++boltffi_i) out[boltffi_i] = 0;"
-    ));
-    lines.push("    (void)args;".to_owned());
     if has_status_out {
         lines.push("    FfiStatus __boltffi_status = {0};".to_owned());
     }
@@ -367,55 +408,46 @@ fn render_shim_core(
 
     let mut args = Vec::new();
     let mut record_writebacks = Vec::new();
-    let mut word = start_word;
-    for parameter in parameters {
-        let argument_word = word;
+    for (index, parameter) in parameters.iter().enumerate() {
+        let first = format!("__boltffi_a{index}");
+        let second = format!("__boltffi_b{index}");
         match parameter.kind() {
             NativeParameterKind::Scalar(scalar) => {
-                let c_type = scalar.c_type();
-                let (local_type, decode_kind, _) = scalar_local_type(c_type)?;
+                let (local_type, decode_kind, _) = scalar_local_type(scalar.c_type())?;
                 let name = scalar.name().to_string();
-                let raw = format!("args[{argument_word}]");
+                signature.push(format!("{} {first}", c_carrier(scalar.ty())));
                 let expression = match decode_kind {
-                    "bool" => format!("(bool)(({raw}) != 0)"),
-                    "f32" => format!("boltffi_graalvm_f32_bits((uint32_t)({raw}))"),
-                    "f64" => format!("boltffi_graalvm_f64_bits({raw})"),
-                    "pointer" => format!("(uintptr_t)({raw})"),
-                    _ => format!("({local_type})({raw})"),
+                    "bool" => format!("(bool)({first} != 0)"),
+                    _ => format!("({local_type}){first}"),
                 };
                 lines.push(format!("    {local_type} {name} = {expression};"));
-                let c_arguments = parameter
-                    .c_arguments()
-                    .map_err(|_| "scalar parameter cannot be lowered to the C ABI")?;
-                args.extend(c_arguments.into_iter().map(|value| value.to_string()));
+                extend_c_arguments(&mut args, parameter)?;
             }
             NativeParameterKind::Option(option) => {
-                let name = option.name().to_string();
-                let local = format!("__boltffi_option_{name}");
+                let local = format!("__boltffi_option_{}", option.name());
                 let value = option.value();
-                let value_type = value.value_type().to_string();
-                let element = value.element();
+                signature.push(format!("int32_t {first}"));
+                signature.push(format!("{} {second}", c_carrier(value.element())));
+                let expression = match value.element() {
+                    JniType::Boolean => format!("(bool)({second} != 0)"),
+                    _ => format!("({}){second}", value.value_type()),
+                };
                 lines.push(format!("    {} {local} = {{0}};", value.c_type()));
-                lines.push(format!("    if (args[{argument_word}] != 0) {{"));
+                lines.push(format!("    if ({first} != 0) {{"));
                 lines.push(format!("        {local}.is_some = true;"));
-                let word = format!("args[{}]", argument_word + 1);
-                lines.push(format!(
-                    "        {local}.value = {};",
-                    decode_scalar_word_for_type(&word, &value_type, element)
-                ));
+                lines.push(format!("        {local}.value = {expression};"));
                 lines.push("    }".to_owned());
                 args.push(local);
             }
             NativeParameterKind::Bytes(bytes) => {
                 let pointer = bytes.pointer().to_string();
                 let length = bytes.length().to_string();
+                signature.push(format!("int64_t {first}"));
+                signature.push(format!("int64_t {second}"));
                 lines.push(format!(
-                    "    const uint8_t *{pointer} = (const uint8_t *)(uintptr_t)args[{argument_word}];"
+                    "    const uint8_t *{pointer} = (const uint8_t *)(uintptr_t){first};"
                 ));
-                lines.push(format!(
-                    "    uintptr_t {length} = (uintptr_t)args[{}];",
-                    argument_word + 1
-                ));
+                lines.push(format!("    uintptr_t {length} = (uintptr_t){second};"));
                 if let Some(writeback) = bytes.writeback() {
                     let local = writeback.local().to_string();
                     lines.push(format!("    FfiWriteback {local} = {{0}};"));
@@ -423,239 +455,211 @@ fn render_shim_core(
                         "    {local}.input = boltffi_span({pointer}, {length});"
                     ));
                 }
-                let c_arguments = parameter
-                    .c_arguments()
-                    .map_err(|_| "byte parameter cannot be lowered to the C ABI")?;
-                args.extend(c_arguments.into_iter().map(|value| value.to_string()));
+                extend_c_arguments(&mut args, parameter)?;
             }
             NativeParameterKind::DirectVector(vector) => {
                 let pointer = vector.pointer().to_string();
                 let length = vector.length().to_string();
                 let pointer_type = vector.pointer_type().to_string();
+                signature.push(format!("int64_t {first}"));
+                signature.push(format!("int64_t {second}"));
                 lines.push(format!(
-                    "    {pointer_type} {pointer} = ({pointer_type})(uintptr_t)args[{argument_word}];"
+                    "    {pointer_type} {pointer} = ({pointer_type})(uintptr_t){first};"
                 ));
-                lines.push(format!(
-                    "    uintptr_t {length} = (uintptr_t)args[{}];",
-                    argument_word + 1
-                ));
-                let c_arguments = parameter
-                    .c_arguments()
-                    .map_err(|_| "direct vector parameter cannot be lowered to the C ABI")?;
-                args.extend(c_arguments.into_iter().map(|value| value.to_string()));
+                lines.push(format!("    uintptr_t {length} = (uintptr_t){second};"));
+                extend_c_arguments(&mut args, parameter)?;
             }
             NativeParameterKind::Record(record) => {
-                let pointer = format!("__boltffi_record_ptr_{word}");
-                let capacity = format!("__boltffi_record_cap_{word}");
                 let c_type = record.c_type().to_string();
+                let local = record.local().to_string();
+                signature.push(format!("int64_t {first}"));
+                lines.push(format!("    {c_type} {local};"));
                 lines.push(format!(
-                    "    void *{pointer} = (void *)(uintptr_t)args[{argument_word}];"
-                ));
-                lines.push(format!(
-                    "    uintptr_t {capacity} = (uintptr_t)args[{}];",
-                    argument_word + 1
-                ));
-                lines.push(format!(
-                    "    if ({capacity} < sizeof({c_type})) {{ out[0] = UINT64_C({ERROR_CAPACITY}); return; }}"
-                ));
-                lines.push(format!("    {c_type} {} = {{0}};", record.local()));
-                lines.push(format!(
-                    "    memcpy(&{}, {pointer}, sizeof({c_type}));",
-                    record.local()
+                    "    memcpy(&{local}, (const void *)(uintptr_t){first}, sizeof({local}));"
                 ));
                 if record.mutated() {
-                    record_writebacks.push((pointer, record.local().to_string(), c_type));
+                    record_writebacks.push(format!(
+                        "    memcpy((void *)(uintptr_t){first}, &{local}, sizeof({local}));"
+                    ));
                 }
                 args.push(record.c_argument().to_string());
             }
             NativeParameterKind::Callback(callback) => {
-                let name = callback.name().to_string();
-                lines.push(format!("    uint64_t {name} = args[{argument_word}];"));
+                signature.push(format!("int64_t {first}"));
                 args.push(format!(
-                    "{prefix}_callback_parameter({name}, {})",
+                    "{prefix}_callback_parameter((uint64_t){first}, {})",
                     callback.create_handle().as_str()
                 ));
             }
             NativeParameterKind::Closure(closure) => {
-                let name = closure.name().to_string();
-                lines.push(format!("    uint64_t {name} = args[{argument_word}];"));
-                let c_arguments = parameter
-                    .c_arguments()
-                    .map_err(|_| "closure parameter cannot be lowered to the C ABI")?;
-                args.extend(c_arguments.into_iter().map(|value| value.to_string()));
+                signature.push(format!("int64_t {first}"));
+                lines.push(format!(
+                    "    uint64_t {} = (uint64_t){first};",
+                    closure.name()
+                ));
+                extend_c_arguments(&mut args, parameter)?;
             }
             NativeParameterKind::Continuation(continuation) => {
-                let name = continuation.name().to_string();
-                lines.push(format!("    uint64_t {name} = args[{argument_word}];"));
-                let c_arguments = parameter
-                    .c_arguments()
-                    .map_err(|_| "continuation parameter cannot be lowered to the C ABI")?;
-                args.extend(c_arguments.into_iter().map(|value| value.to_string()));
+                signature.push(format!("int64_t {first}"));
+                lines.push(format!(
+                    "    uint64_t {} = (uint64_t){first};",
+                    continuation.name()
+                ));
+                extend_c_arguments(&mut args, parameter)?;
             }
         }
-        word += parameter_words(parameter);
     }
 
     let call = call_builder(&args);
+    let checks_status = checked && has_status_out;
+    let status = if checks_status {
+        "(uint32_t)__boltffi_status.code"
+    } else {
+        "0"
+    };
     match returns {
-        NativeReturn::Void => {
-            lines.push(format!("    {call};"));
-            if checks_completion_status {
-                lines.push(
-                    "    if (__boltffi_status.code != 0) out[0] = (uint64_t)(uint32_t)__boltffi_status.code;"
-                        .to_owned(),
-                );
-            }
-        }
-        NativeReturn::Deferred(_) => {
+        NativeReturn::Void | NativeReturn::Deferred(_) => {
             lines.push(format!("    {call};"));
         }
-        NativeReturn::Status => {
+        NativeReturn::Status | NativeReturn::StatusWriteback(_) => {
             lines.push(format!("    FfiStatus __boltffi_result = {call};"));
-            lines.push("    out[0] = (uint64_t)(uint32_t)__boltffi_result.code;".to_owned());
-        }
-        NativeReturn::StatusWriteback(writeback) => {
-            lines.push(format!("    FfiStatus __boltffi_result = {call};"));
-            lines.push("    out[0] = (uint64_t)(uint32_t)__boltffi_result.code;".to_owned());
-            lines.push(format!(
-                "    boltffi_graalvm_pack_buf(out, {});",
-                writeback.output()
-            ));
-        }
-        NativeReturn::Bytes => {
-            lines.push(format!("    FfiBuf_u8 __boltffi_result = {call};"));
-            lines.push("    boltffi_graalvm_pack_buf(out, __boltffi_result);".to_owned());
-            if checks_completion_status {
-                lines.push(
-                    "    if (__boltffi_status.code != 0) out[0] = (uint64_t)(uint32_t)__boltffi_status.code;"
-                        .to_owned(),
-                );
-            }
-        }
-        NativeReturn::Record(record) => {
-            let c_type = record.c_type().to_string();
-            lines.push(format!("    {c_type} __boltffi_result = {call};"));
-            lines.push(
-                "    boltffi_graalvm_pack_buf(out, boltffi_buf_from_bytes((const uint8_t *)&__boltffi_result, sizeof(__boltffi_result)));"
-                    .to_owned(),
-            );
-            if checks_completion_status {
-                lines.push(
-                    "    if (__boltffi_status.code != 0) out[0] = (uint64_t)(uint32_t)__boltffi_status.code;"
-                        .to_owned(),
-                );
-            }
-        }
-        NativeReturn::Value(scalar) => {
-            match value_declaration {
-                Some(declaration) => lines.push(format!("    {declaration} = {call};")),
-                None => {
-                    let result_type = returns
-                        .c_result_type()
-                        .map_err(|_| "unsupported scalar return type")?;
-                    lines.push(format!("    {result_type} __boltffi_result = {call};"));
-                }
-            }
-            lines.push(format!(
-                "    out[1] = {};",
-                encode_scalar("__boltffi_result", scalar.jni_type())
-            ));
-            if checks_completion_status {
-                lines.push(
-                    "    if (__boltffi_status.code != 0) out[0] = (uint64_t)(uint32_t)__boltffi_status.code;"
-                        .to_owned(),
-                );
-            }
-        }
-        NativeReturn::Option(option) => {
-            let c_type = option.c_type().to_string();
-            lines.push(format!("    {c_type} __boltffi_result = {call};"));
-            lines.push("    if (__boltffi_result.is_some) {".to_owned());
-            lines.push("        out[1] = 1;".to_owned());
-            lines.push(format!(
-                "        out[2] = {};",
-                encode_scalar("__boltffi_result.value", option.element())
-            ));
-            lines.push("    }".to_owned());
-            if checks_completion_status {
-                lines.push(
-                    "    if (__boltffi_status.code != 0) out[0] = (uint64_t)(uint32_t)__boltffi_status.code;"
-                        .to_owned(),
-                );
-            }
         }
         NativeReturn::Fallible(fallible) => {
-            let c_type = fallible.c_type().to_string();
-            lines.push(format!("    {c_type} __boltffi_fallible = {call};"));
-            lines.push("    out[0] = (uint64_t)__boltffi_fallible.outcome;".to_owned());
-            lines.push("    if (__boltffi_fallible.outcome == 0) {".to_owned());
-            lines.extend(lines_for_success(prefix, fallible.success())?);
-            lines.push("    } else if (__boltffi_fallible.outcome == 1) {".to_owned());
-            lines.push(
-                "        boltffi_graalvm_pack_buf(out, __boltffi_fallible.error);".to_owned(),
-            );
-            lines.push("    }".to_owned());
-        }
-        NativeReturn::Callback(_) => {
-            let result_type = returns
-                .c_result_type()
-                .map_err(|_| "unsupported callback handle return type")?;
-            lines.push(format!("    {result_type} __boltffi_result = {call};"));
             lines.push(format!(
-                "    out[1] = (uint64_t){prefix}_callback_handle_new_owned(__boltffi_result);"
+                "    {} __boltffi_fallible = {call};",
+                fallible.c_type()
             ));
-            if checks_completion_status {
-                lines.push(
-                    "    if (__boltffi_status.code != 0) out[0] = (uint64_t)(uint32_t)__boltffi_status.code;"
-                        .to_owned(),
-                );
-            }
         }
         NativeReturn::Closure(_) => return Err("closure returns are not supported yet"),
+        _ => match value_declaration {
+            Some(declaration) => lines.push(format!("    {declaration} = {call};")),
+            None => {
+                let result_type = returns
+                    .c_result_type()
+                    .map_err(|_| "unsupported C result type")?;
+                lines.push(format!("    {result_type} __boltffi_result = {call};"));
+            }
+        },
     }
-    for (pointer, local, c_type) in record_writebacks {
-        lines.push(format!(
-            "    memcpy({pointer}, &{local}, sizeof({c_type}));"
-        ));
+    lines.extend(record_writebacks);
+    match channel {
+        ShimReturn::Void => {}
+        ShimReturn::Value(jni) => lines.push(match (returns, jni) {
+            (NativeReturn::Callback(_), _) => {
+                format!("    return (int64_t){prefix}_callback_handle_new_owned(__boltffi_result);")
+            }
+            (_, JniType::Boolean) => "    return __boltffi_result ? 1 : 0;".to_owned(),
+            (_, JniType::Long) => {
+                "    return (int64_t)(uint64_t)(uintptr_t)__boltffi_result;".to_owned()
+            }
+            _ => format!("    return ({})__boltffi_result;", c_carrier(jni)),
+        }),
+        ShimReturn::Code => lines.push(match returns {
+            NativeReturn::Status => "    return (int32_t)__boltffi_result.code;".to_owned(),
+            _ => format!("    return (int32_t){status};"),
+        }),
+        ShimReturn::Words => {
+            lines.push("    uint64_t *out = boltffi_graalvm_result;".to_owned());
+            match returns {
+                NativeReturn::Fallible(fallible) => {
+                    lines.push("    out[0] = (uint64_t)__boltffi_fallible.outcome;".to_owned());
+                    lines.push("    if (__boltffi_fallible.outcome == 0) {".to_owned());
+                    lines.extend(
+                        lines_for_success(
+                            prefix,
+                            fallible.success(),
+                            "__boltffi_fallible.success",
+                        )?
+                        .into_iter()
+                        .map(|line| format!("    {line}")),
+                    );
+                    lines.push("    } else if (__boltffi_fallible.outcome == 1) {".to_owned());
+                    lines.push(
+                        "        boltffi_graalvm_pack_buf(out, __boltffi_fallible.error);"
+                            .to_owned(),
+                    );
+                    lines.push("    }".to_owned());
+                }
+                NativeReturn::StatusWriteback(writeback) => {
+                    let output = writeback.output();
+                    lines.push("    out[0] = (uint32_t)__boltffi_result.code;".to_owned());
+                    lines.push(format!(
+                        "    if (__boltffi_result.code != 0) {{ boltffi_graalvm_discard_buf({output}); return out; }}"
+                    ));
+                    lines.push(format!("    boltffi_graalvm_lend_buf(out, {output});"));
+                }
+                _ => {
+                    lines.push(format!("    out[0] = {status};"));
+                    if checks_status {
+                        let discard = match returns {
+                            NativeReturn::Bytes => {
+                                "boltffi_graalvm_discard_buf(__boltffi_result); "
+                            }
+                            _ => "",
+                        };
+                        lines.push(format!("    if (out[0] != 0) {{ {discard}return out; }}"));
+                    }
+                    lines.extend(lines_for_success(prefix, returns, "__boltffi_result")?);
+                }
+            }
+            lines.push("    return out;".to_owned());
+        }
     }
 
-    lines.push("}".to_owned());
-    Ok(lines.join("\n"))
+    let signature = if signature.is_empty() {
+        "void".to_owned()
+    } else {
+        signature.join(", ")
+    };
+    Ok(format!(
+        "{} {shim}({signature}) {{\n{}\n}}",
+        channel.c_type(),
+        lines.join("\n")
+    ))
 }
 
-fn lines_for_success(prefix: &str, success: &NativeReturn) -> Result<Vec<String>, &'static str> {
+fn extend_c_arguments(
+    args: &mut Vec<String>,
+    parameter: &NativeParameter,
+) -> Result<(), &'static str> {
+    let arguments = parameter
+        .c_arguments()
+        .map_err(|_| "parameter cannot be lowered to the C ABI")?;
+    args.extend(arguments.into_iter().map(|value| value.to_string()));
+    Ok(())
+}
+
+/// Writes a successful `value` into the result words after the outcome.
+fn lines_for_success(
+    prefix: &str,
+    success: &NativeReturn,
+    value: &str,
+) -> Result<Vec<String>, &'static str> {
     Ok(match success {
         NativeReturn::Void => Vec::new(),
         NativeReturn::Value(scalar) => vec![format!(
-            "        out[1] = {};",
-            encode_scalar("__boltffi_fallible.success", scalar.jni_type())
+            "    out[1] = {};",
+            encode_scalar(value, scalar.jni_type())
         )],
         NativeReturn::Option(option) => vec![
-            "        if (__boltffi_fallible.success.is_some) {".to_owned(),
-            "            out[1] = 1;".to_owned(),
+            format!("    out[1] = {value}.is_some ? 1 : 0;"),
             format!(
-                "            out[2] = {};",
-                encode_scalar("__boltffi_fallible.success.value", option.element())
+                "    if ({value}.is_some) out[2] = {};",
+                encode_scalar(&format!("{value}.value"), option.element())
             ),
-            "        }".to_owned(),
         ],
-        NativeReturn::Bytes => {
-            vec!["        boltffi_graalvm_pack_buf(out, __boltffi_fallible.success);".to_owned()]
-        }
-        NativeReturn::Record(_) => vec![
-            "        boltffi_graalvm_pack_buf(out, boltffi_buf_from_bytes((const uint8_t *)&__boltffi_fallible.success, sizeof(__boltffi_fallible.success)));"
-                .to_owned(),
-        ],
+        NativeReturn::Bytes => vec![format!("    boltffi_graalvm_lend_buf(out, {value});")],
+        NativeReturn::Record(_) => vec![format!(
+            "    boltffi_graalvm_pack_record(out, &{value}, sizeof({value}));"
+        )],
+        NativeReturn::Callback(_) => vec![format!(
+            "    out[1] = {prefix}_callback_handle_new_owned({value});"
+        )],
         NativeReturn::StatusWriteback(_) => {
             return Err("fallible writeback returns are not supported");
         }
         NativeReturn::Fallible(_) => return Err("nested fallible returns are not supported"),
-        NativeReturn::Status => {
-            return Err("fallible status returns are not supported");
-        }
-        NativeReturn::Callback(_) => vec![format!(
-            "        out[1] = (uint64_t){prefix}_callback_handle_new_owned(__boltffi_fallible.success);"
-        )],
+        NativeReturn::Status => return Err("fallible status returns are not supported"),
         NativeReturn::Closure(_) => return Err("closure returns are not supported yet"),
         NativeReturn::Deferred(_) => return Err("deferred callback returns are not supported yet"),
     })

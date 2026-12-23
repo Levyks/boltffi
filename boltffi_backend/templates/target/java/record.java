@@ -99,7 +99,7 @@ package {{ package }};
 
 {% endif %}
     java.nio.ByteBuffer toDirectBuffer() {
-        java.nio.ByteBuffer buffer = java.nio.ByteBuffer
+        java.nio.ByteBuffer buffer = {{ direct_allocator }}
             .allocateDirect(STRUCT_SIZE)
             .order(java.nio.ByteOrder.nativeOrder());
         writeToDirectBuffer(buffer, 0);

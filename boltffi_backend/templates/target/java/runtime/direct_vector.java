@@ -116,6 +116,48 @@ final class DirectVectorCodec {
         }
         return values;
     }
+{%- if borrows_results %}
+
+    static boolean[] readBooleanArray(BoltFfiBuffer lent) {
+        return BoltFfiStatic.readNativeBooleans(lent.address(), exactLength(lent.length(), 1));
+    }
+
+    static byte[] readByteArray(BoltFfiBuffer lent) {
+        return BoltFfiStatic.readNativeBytes(lent.address(), exactLength(lent.length(), 1));
+    }
+
+    static short[] readShortArray(BoltFfiBuffer lent) {
+        return BoltFfiStatic.readNativeShorts(lent.address(), exactLength(lent.length(), 2));
+    }
+
+    static int[] readIntArray(BoltFfiBuffer lent) {
+        return BoltFfiStatic.readNativeInts(lent.address(), exactLength(lent.length(), 4));
+    }
+
+    static long[] readLongArray(BoltFfiBuffer lent) {
+        return BoltFfiStatic.readNativeLongs(lent.address(), exactLength(lent.length(), 8));
+    }
+
+    static float[] readFloatArray(BoltFfiBuffer lent) {
+        return BoltFfiStatic.readNativeFloats(lent.address(), exactLength(lent.length(), 4));
+    }
+
+    static double[] readDoubleArray(BoltFfiBuffer lent) {
+        return BoltFfiStatic.readNativeDoubles(lent.address(), exactLength(lent.length(), 8));
+    }
+
+    static <T> java.util.List<T> readRecords(BoltFfiBuffer lent, int size, DirectRecordRead<T> read) {
+        // One bulk copy, then field reads from the heap, beats reading in place.
+        return readRecords(BoltFfiStatic.readNativeBytes(lent.address(), lent.length()), size, read);
+    }
+
+    private static int exactLength(int length, int width) {
+        if (width <= 0 || length % width != 0) {
+            throw new IllegalArgumentException("invalid direct vector byte size");
+        }
+        return length / width;
+    }
+{%- endif %}
 
     private static java.nio.ByteBuffer ordered(byte[] bytes) {
         return java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.nativeOrder());

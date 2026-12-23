@@ -30,6 +30,12 @@ impl Expression {
         Self(format!("{method}({arguments})"))
     }
 
+    /// Redirects a call expression such as `Owner.method(...)` to the sibling
+    /// method named with `suffix`.
+    pub fn sibling_call(self, suffix: &str) -> Self {
+        Self(self.0.replacen('(', &format!("{suffix}("), 1))
+    }
+
     pub fn static_member(ty: TypeName, member: Identifier) -> Self {
         Self(format!("{ty}.{member}"))
     }

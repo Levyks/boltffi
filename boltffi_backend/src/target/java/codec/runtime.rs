@@ -5,11 +5,15 @@ use crate::core::{AuxChunk, HelperId, Result, TextChunk};
 
 #[derive(AskamaTemplate)]
 #[template(path = "target/java/runtime/wire.java", escape = "none")]
-struct RuntimeTemplate;
+struct RuntimeTemplate {
+    borrows_results: bool,
+}
 
 #[derive(AskamaTemplate)]
 #[template(path = "target/java/runtime/direct_vector.java", escape = "none")]
-struct DirectVectorTemplate;
+struct DirectVectorTemplate {
+    borrows_results: bool,
+}
 
 #[derive(AskamaTemplate)]
 #[template(path = "target/java/runtime/async.java", escape = "none")]
@@ -37,16 +41,38 @@ pub struct Runtime;
 
 impl Runtime {
     pub fn helper() -> Result<AuxChunk> {
-        Ok(AuxChunk::Helper {
-            id: HelperId::new(CanonicalName::single("java_wire_runtime")),
-            text: TextChunk::new(RuntimeTemplate.render()?),
-        })
+        Self::wire(false)
     }
 
     pub fn direct_vector_helper() -> Result<AuxChunk> {
+        Self::direct_vector(false)
+    }
+
+    /// Replaces the shared decoding runtimes with ones that also read lent
+    /// native buffers (see [`JavaBridge::lends_results`]).
+    ///
+    /// [`JavaBridge::lends_results`]: crate::target::java::bridge::JavaBridge::lends_results
+    pub fn reading_lent_results(chunk: AuxChunk) -> Result<AuxChunk> {
+        if chunk == Self::wire(false)? {
+            Self::wire(true)
+        } else if chunk == Self::direct_vector(false)? {
+            Self::direct_vector(true)
+        } else {
+            Ok(chunk)
+        }
+    }
+
+    fn wire(borrows_results: bool) -> Result<AuxChunk> {
+        Ok(AuxChunk::Helper {
+            id: HelperId::new(CanonicalName::single("java_wire_runtime")),
+            text: TextChunk::new(RuntimeTemplate { borrows_results }.render()?),
+        })
+    }
+
+    fn direct_vector(borrows_results: bool) -> Result<AuxChunk> {
         Ok(AuxChunk::Helper {
             id: HelperId::new(CanonicalName::single("java_direct_vector_runtime")),
-            text: TextChunk::new(DirectVectorTemplate.render()?),
+            text: TextChunk::new(DirectVectorTemplate { borrows_results }.render()?),
         })
     }
 

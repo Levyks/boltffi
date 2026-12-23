@@ -152,3 +152,19 @@ impl Names {
             })
     }
 }
+
+/// Returns the byte size of every direct record, keyed by its C typedef name.
+pub(crate) fn direct_record_sizes(bindings: &Bindings<Native>) -> Result<BTreeMap<String, u64>> {
+    bindings
+        .decls()
+        .iter()
+        .filter_map(|decl| match DeclarationRef::from(decl) {
+            DeclarationRef::Record(RecordDecl::Direct(record)) => Some(record),
+            _ => None,
+        })
+        .map(|record| {
+            let name = Identifier::parse(name::Spelling::new(record.name()).typedef())?;
+            Ok((name.to_string(), record.layout().size().get()))
+        })
+        .collect()
+}

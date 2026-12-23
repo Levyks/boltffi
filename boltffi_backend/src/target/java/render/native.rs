@@ -6,9 +6,9 @@ use boltffi_binding::NativeSymbol;
 use crate::{
     core::{Error, Result},
     target::java::bridge::{
-        CallbackCompletionInvoker, CallbackCompletionPayloadValue, CallbackHandleLifecycle,
-        CallbackHandleMethod, DirectStreamBatchMethod, JavaBridge, NativeMethod, NativeParameter,
-        NativeParameterKind, NativeReturn,
+        BORROWED_RESULT_SUFFIX, CallbackCompletionInvoker, CallbackCompletionPayloadValue,
+        CallbackHandleLifecycle, CallbackHandleMethod, DirectStreamBatchMethod, JavaBridge,
+        NativeMethod, NativeParameter, NativeParameterKind, NativeReturn,
     },
     target::java::{
         JavaHost, JavaVersion,
@@ -372,6 +372,20 @@ impl Method {
         ))
     }
 
+    /// Renders the sibling of a byte-returning method that lends its buffer.
+    pub fn render_borrowed_native_body(&self, body: &[String]) -> Result<String> {
+        self.render_static_native_body(body).map(|method| {
+            method.replacen(
+                &format!("static {} {}(", self.returns, self.name),
+                &format!(
+                    "static BoltFfiBuffer {}{BORROWED_RESULT_SUFFIX}(",
+                    self.name
+                ),
+                1,
+            )
+        })
+    }
+
     /// Formats this native owner method for generation diagnostics.
     pub(crate) fn signature_for_diagnostic(&self) -> String {
         let parameters = self
@@ -382,20 +396,6 @@ impl Method {
             .collect::<Vec<_>>()
             .join(", ");
         format!("{}({}) : {}", self.name, parameters, self.returns)
-    }
-
-    /// Renders one private uniform `@CFunction` shim declaration.
-    pub fn render_static_uniform_declaration(name: &str) -> String {
-        format!(
-            "    @org.graalvm.nativeimage.c.function.CFunction(\"{name}\") static native void {name}(org.graalvm.nativeimage.c.type.CCharPointer args, org.graalvm.nativeimage.c.type.CCharPointer out);"
-        )
-    }
-
-    /// Renders one private typed `@CFunction` declaration.
-    pub fn render_static_typed_declaration(name: &str, parameters: &str) -> String {
-        format!(
-            "    @org.graalvm.nativeimage.c.function.CFunction(\"{name}\") static native void {name}({parameters});"
-        )
     }
 }
 

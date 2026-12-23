@@ -87,11 +87,13 @@ impl HandleMethod {
         )?;
         let invocation = match completion {
             Some(_) => vec![Statement::expression(prepared.call().clone())],
-            None => {
-                prepared
-                    .returned()
-                    .statements(prepared.call().clone(), version, context, None)?
-            }
+            None => prepared.returned().statements(
+                prepared.call().clone(),
+                version,
+                context,
+                None,
+                bridge.lends_results(),
+            )?,
         };
         let (acquire, protected) = prepared.guard(invocation, &native_owner)?;
         let asynchronous = completion

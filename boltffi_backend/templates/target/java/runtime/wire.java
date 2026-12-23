@@ -21,6 +21,16 @@ final class WireReader {
             .wrap(java.util.Objects.requireNonNull(bytes, "null buffer returned"))
             .order(java.nio.ByteOrder.LITTLE_ENDIAN);
     }
+{%- if borrows_results %}
+
+    /**
+     * Reads a copy of a buffer lent by Rust. One bulk copy costs less than
+     * reading many small values through a view of native memory.
+     */
+    WireReader(BoltFfiBuffer lent) {
+        this(BoltFfiStatic.readNativeBytes(lent.address(), lent.length()));
+    }
+{%- endif %}
 
     boolean readBoolean() { return buffer.get() != 0; }
     byte readByte() { return buffer.get(); }
@@ -251,6 +261,10 @@ final class WireWriter {
     void writeUri(java.net.URI value) { writeString(value.toString()); }
 
     void writeString(String value) {
+{%- if borrows_results %}
+        // Bulk encoding wins for longer strings despite its temporary array.
+        if (value.length() <= 48 && BoltFfiStatic.writeAscii(buffer, value)) return;
+{%- endif %}
         writeBytes(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
@@ -403,6 +417,7 @@ final class WireLease implements AutoCloseable {
         this.owner = owner;
         this.buffer = buffer;
         this.writer = new WireWriter(buffer);
+        buffer.order(java.nio.ByteOrder.LITTLE_ENDIAN);
         reopen();
     }
 
@@ -413,7 +428,6 @@ final class WireLease implements AutoCloseable {
 
     WireLease reopen() {
         buffer.clear();
-        buffer.order(java.nio.ByteOrder.LITTLE_ENDIAN);
         closed = false;
         return this;
     }
@@ -439,9 +453,16 @@ final class WireWriterPoolState {
     private static final int CACHE_SIZE = 4;
     private static final int MAX_CACHED_LEASE_BYTES = 1024 * 1024;
     private final java.util.ArrayDeque<WireLease> leases = new java.util.ArrayDeque<>(CACHE_SIZE);
+    /** The last released lease, which most calls take back without touching the queue. */
+    private WireLease latest;
 
     WireLease acquire(int capacity) {
         int required = Math.max(capacity, 1);
+        WireLease recent = latest;
+        if (recent != null && recent.capacity() >= required) {
+            latest = null;
+            return recent.reopen();
+        }
         int remaining = leases.size();
         while (remaining > 0) {
             WireLease candidate = leases.pollFirst();
@@ -456,10 +477,13 @@ final class WireWriterPoolState {
         if (lease.capacity() > MAX_CACHED_LEASE_BYTES) {
             return;
         }
-        if (leases.size() == CACHE_SIZE) {
+        WireLease previous = latest;
+        latest = lease;
+        if (previous == null) return;
+        if (leases.size() == CACHE_SIZE - 1) {
             leases.pollLast();
         }
-        leases.addFirst(lease);
+        leases.addFirst(previous);
     }
 }
 

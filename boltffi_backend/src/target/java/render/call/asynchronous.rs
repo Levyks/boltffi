@@ -80,7 +80,13 @@ impl AsyncCall {
         let continuation = Expression::identifier(Identifier::known("continuation"));
         let complete_call = complete.call(scope.native_owner, [future.clone()])?;
         let mut complete_body = error.clone().wrap(
-            returned.statements(complete_call, scope.version, scope.context, scope.package)?,
+            returned.statements(
+                complete_call,
+                scope.version,
+                scope.context,
+                scope.package,
+                scope.bridge.lends_results(),
+            )?,
             scope.version,
             scope.context,
             scope.package,

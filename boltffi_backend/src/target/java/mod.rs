@@ -417,6 +417,10 @@ impl JavaHost {
                 DeclarationRef::Record(declaration),
             )?
             .as_ref(),
+            match self.graalvm_library {
+                Some(_) => "BoltFfiStatic",
+                None => "java.nio.ByteBuffer",
+            },
         )
     }
 

@@ -26,6 +26,7 @@ pub use enumeration::{Enum, EnumVariant};
 pub use function::Function;
 pub use header::{CBridge, HeaderInclude};
 pub use identifier::Identifier;
+pub(crate) use names::direct_record_sizes;
 pub use parameter::{ClosureCall, Parameter, ParameterKind, Slot, slots};
 pub use record::{Field, Record};
 pub use stream::{DirectStreamBatch, Stream, StreamBatch};

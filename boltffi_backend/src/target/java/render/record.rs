@@ -32,6 +32,8 @@ struct RecordTemplate<'record> {
     package: &'record JavaPackage,
     record: &'record Record,
     async_namespace: Option<&'record super::async_api::AsyncNamespace>,
+    /// Class providing `allocateDirect` for record arguments.
+    direct_allocator: &'static str,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,12 +110,14 @@ impl Record {
         &self,
         package: &JavaPackage,
         async_namespace: Option<&super::async_api::AsyncNamespace>,
+        direct_allocator: &'static str,
     ) -> Result<Emitted> {
         let emitted = Emitted::primary(
             RecordTemplate {
                 package,
                 record: self,
                 async_namespace,
+                direct_allocator,
             }
             .render()?,
         );

@@ -1,29 +1,35 @@
 //! Java-side generation for the GraalVM static variant.
 //!
 //! The public Java declarations are rendered by the shared Java renderers. This
-//! module renders the private `Native` wrappers, the uniform `@CFunction`
-//! declarations, and (in later phases) the static callback entry points.
+//! module renders the private `Native` wrappers, their typed `@CFunction`
+//! declarations, and the static callback entry points.
+//!
+//! A wrapper costs one native transition plus whatever its shape requires:
+//! direct buffers cross by address, heap arrays are pinned for the call, and
+//! results arrive in a register or in a thread-local block owned by the shim
+//! (see [`ShimReturn`]).
+
+use std::collections::BTreeMap;
 
 use boltffi_binding::{CallbackId, SymbolId};
 
 use crate::{
     bridge::{
         graalvm_static::{
-            ERROR_CAPACITY, ERROR_INVALID_CALLBACK, ERROR_STREAM_OVERFLOW, OUT_WORDS,
-            builtin_entry_name, callback_entry_name, callback_handle_clone_shim_name,
+            ERROR_INVALID_CALLBACK, INLINE_BUFFER_BYTES, INLINE_RECORD_BYTES, RESULT_HEADER_WORDS,
+            ShimReturn, builtin_entry_name, callback_entry_name, callback_handle_clone_shim_name,
             callback_handle_completion_entry_name, callback_handle_method_shim_name,
-            callback_handle_release_shim_name, closure_entry_name, completion_shim_name,
-            continuation_entry_name, free_buf_shim_name, init_shim_name, method_args_words,
-            parameter_words, render_c_callback_handle_shim, render_c_direct_batch, render_c_shim,
-            shim_name, shim_prefix, stream_batch_shim_name, validate_callback_completion_invoker,
-            validate_callback_handle_completion, validate_callback_method,
-            validate_closure_registration, validate_method,
+            callback_handle_release_shim_name, closure_entry_name,
+            completion_failure_carries_error, completion_shim_name, continuation_entry_name,
+            free_buf_shim_name, init_shim_name, render_c_callback_handle_shim,
+            render_c_direct_batch, render_c_shim, shim_name, shim_prefix, stream_batch_shim_name,
+            validate_callback_completion_invoker, validate_callback_handle_completion,
+            validate_callback_method, validate_closure_registration,
         },
         jni::{
-            ByteSlots, CallbackCompletionInvoker, CallbackCompletionPayload,
-            CallbackCompletionPayloadValue, ClosureRegistration, JniType, JvmMethodReturn,
-            NativeMethod, NativeParameter, NativeParameterKind, NativeReturn, UpcallArgument,
-            UpcallKind,
+            CallbackCompletionInvoker, CallbackCompletionPayload, CallbackCompletionPayloadValue,
+            ClosureRegistration, JniType, JvmMethodReturn, NativeParameter, NativeParameterKind,
+            NativeReturn, UpcallArgument, UpcallKind,
         },
     },
     core::{Error, Result},
@@ -40,9 +46,13 @@ pub(crate) struct StaticJavaCode {
     pub ensure_initialized: String,
 }
 
+/// Direct record sizes keyed by C typedef name.
+pub(crate) type RecordSizes = BTreeMap<String, u64>;
+
 pub(crate) fn render_static_java(
     library: &str,
     bridge: &dyn JavaBridge,
+    records: &RecordSizes,
     version: JavaVersion,
 ) -> Result<StaticJavaCode> {
     let mut code = StaticJavaCode::default();
@@ -50,75 +60,421 @@ pub(crate) fn render_static_java(
         if render_c_shim(library, method).is_err() {
             continue;
         }
-        let body = render_native_body(library, method, version)?;
-        let java_method = NativeJavaMethod::from_contract(method, version)?;
-        code.native_methods
-            .push(java_method.render_static_native_body(&body)?);
         let shim = shim_name(library, method.c_function().name());
-        code.static_calls
-            .push(NativeJavaMethod::render_static_uniform_declaration(&shim));
+        let mut call = Downcall::new(shim, ShimReturn::for_method(method));
+        for (index, parameter) in method.parameters().iter().enumerate() {
+            call.parameter(index, parameter, records, version)?;
+        }
+        let java_method = NativeJavaMethod::from_contract(method, version)?;
+        call.push_wrappers(&java_method, method.returns(), records, &mut code)?;
     }
     let prefix = shim_prefix(library);
     let init = init_shim_name(library);
-    code.static_calls.push(format!(
-        "    @org.graalvm.nativeimage.c.function.CFunction(\"{init}\") static native void {init}(org.graalvm.nativeimage.Isolate isolate);"
+    code.static_calls.push(cfunction(
+        &init,
+        "void",
+        &["org.graalvm.nativeimage.Isolate"],
     ));
     code.ensure_initialized = format!(
         "    static {{\n        ensureInitialized();\n    }}\n\n    static void ensureInitialized() {{\n        StaticCalls.{init}(org.graalvm.nativeimage.CurrentIsolate.getIsolate());\n    }}"
     );
-    let buf_from_bytes = format!("{prefix}_buf_from_bytes");
-    let callback_error_buf = format!("{prefix}_callback_error_buf");
-    code.static_calls.push(format!(
-        "    @org.graalvm.nativeimage.c.function.CFunction(\"{buf_from_bytes}\") static native void {buf_from_bytes}(org.graalvm.nativeimage.c.type.CCharPointer data, long length, org.graalvm.nativeimage.c.type.CCharPointer out);"
-    ));
-    code.static_calls.push(format!(
-        "    @org.graalvm.nativeimage.c.function.CFunction(\"{callback_error_buf}\") static native void {callback_error_buf}(org.graalvm.nativeimage.c.type.CCharPointer data, long length, org.graalvm.nativeimage.c.type.CCharPointer out);"
-    ));
     let free = free_buf_shim_name(library);
+    // Fixed Java name: the shared support classes release buffers through it.
+    code.static_calls.push(format!(
+        "    @org.graalvm.nativeimage.c.function.CFunction(\"{free}\") static native void freeBuffer(long pointer, long length, long capacity, long align);"
+    ));
+    let alloc = format!("{prefix}_buf_alloc");
     code.static_calls
-        .push(NativeJavaMethod::render_static_typed_declaration(
-            &free,
-            "long pointer, long length, long capacity, long align",
-        ));
-    code.native_methods
-        .push(render_encode_buffer_helper(&buf_from_bytes));
+        .push(cfunction(&alloc, POINTER, &["long"]));
+    code.native_methods.push(render_buffer_helper(&alloc));
     if needs_callback_error_helper(bridge) {
-        code.native_methods.push(render_callback_error_helper(
-            &buf_from_bytes,
+        let callback_error_buf = format!("{prefix}_callback_error_buf");
+        code.static_calls.push(cfunction(
             &callback_error_buf,
+            "void",
+            &["long", "long", "long"],
         ));
+        code.native_methods
+            .push(render_callback_error_helper(&callback_error_buf));
     }
 
     render_builtins(library, &mut code)?;
     render_upcall_entries(library, bridge, version, &mut code)?;
     render_completion_natives(library, bridge, version, &mut code)?;
     render_direct_batches(library, bridge, version, &mut code)?;
-    render_callback_handle_natives(library, bridge, version, &mut code)?;
+    render_callback_handle_natives(library, bridge, records, version, &mut code)?;
     Ok(code)
+}
+
+const POINTER: &str = "org.graalvm.word.Pointer";
+const PINNED: &str = "org.graalvm.nativeimage.PinnedObject";
+
+/// Renders one private typed `@CFunction` declaration.
+fn cfunction<T: AsRef<str>>(name: &str, returns: &str, parameters: &[T]) -> String {
+    let parameters = parameters
+        .iter()
+        .enumerate()
+        .map(|(index, ty)| format!("{} a{index}", ty.as_ref()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "    @org.graalvm.nativeimage.c.function.CFunction(\"{name}\") static native {returns} {name}({parameters});"
+    )
+}
+
+/// Java type matching [`crate::bridge::graalvm_static::ShimReturn`] registers.
+fn java_carrier(jni: JniType) -> &'static str {
+    match jni {
+        JniType::Boolean | JniType::Byte | JniType::Short | JniType::Int => "int",
+        JniType::Long => "long",
+        JniType::Float => "float",
+        JniType::Double => "double",
+    }
+}
+
+fn to_carrier(value: &str, jni: JniType) -> String {
+    match jni {
+        JniType::Boolean => format!("{value} ? 1 : 0"),
+        _ => value.to_owned(),
+    }
+}
+
+fn from_carrier(value: &str, jni: JniType) -> String {
+    match jni {
+        JniType::Boolean => format!("{value} != 0"),
+        JniType::Byte => format!("(byte) {value}"),
+        JniType::Short => format!("(short) {value}"),
+        _ => value.to_owned(),
+    }
+}
+
+/// Reads one word of the thread-local result block.
+fn result_word(index: usize) -> String {
+    format!("__boltffiOut.readLong({})", index * 8)
+}
+
+/// One typed call from Java into a generated C shim.
+struct Downcall {
+    shim: String,
+    channel: ShimReturn,
+    rejects_callback: bool,
+    /// Statements that validate and convert arguments before the call.
+    setup: Vec<String>,
+    /// Heap arrays pinned for the duration of the call: (pin, array).
+    pins: Vec<(String, String)>,
+    types: Vec<&'static str>,
+    arguments: Vec<String>,
+    /// Buffers whose memory must outlive the call.
+    buffers: Vec<String>,
+}
+
+impl Downcall {
+    fn new(shim: String, channel: ShimReturn) -> Self {
+        Self {
+            shim,
+            channel,
+            rejects_callback: false,
+            setup: Vec::new(),
+            pins: Vec::new(),
+            types: Vec::new(),
+            arguments: Vec::new(),
+            buffers: Vec::new(),
+        }
+    }
+
+    fn argument(&mut self, ty: &'static str, value: String) {
+        self.types.push(ty);
+        self.arguments.push(value);
+    }
+
+    /// Passes a heap array as a pinned address and a length.
+    fn pinned(&mut self, index: usize, array: &str) {
+        let pin = format!("__boltffiPin{index}");
+        self.argument("long", format!("BoltFfiStatic.address({pin})"));
+        self.argument("long", format!("{array}.length"));
+        self.pins.push((pin, array.to_owned()));
+    }
+
+    fn parameter(
+        &mut self,
+        index: usize,
+        parameter: &NativeParameter,
+        records: &RecordSizes,
+        version: JavaVersion,
+    ) -> Result<()> {
+        match parameter.kind() {
+            NativeParameterKind::Scalar(scalar) => {
+                let name = escape(parameter.name().as_str(), version)?;
+                self.argument(java_carrier(scalar.ty()), to_carrier(&name, scalar.ty()));
+            }
+            NativeParameterKind::Option(option) => {
+                let name = escape(option.name().as_str(), version)?;
+                let element = option.value().element();
+                self.argument("int", format!("{name} != null ? 1 : 0"));
+                let (value, absent) = match element {
+                    JniType::Boolean => (format!("({name}[0] ? 1 : 0)"), "0"),
+                    _ => (format!("{name}[0]"), "0"),
+                };
+                self.argument(
+                    java_carrier(element),
+                    format!("{name} != null ? {value} : {absent}"),
+                );
+            }
+            NativeParameterKind::Bytes(bytes) => {
+                let name = escape(bytes.name().as_str(), version)?;
+                let length = escape(bytes.length().as_str(), version)?;
+                self.setup.push(format!(
+                    "long __boltffiAddress{index} = BoltFfiStatic.address({name}, {length});"
+                ));
+                self.argument("long", format!("__boltffiAddress{index}"));
+                self.argument("long", length);
+                self.buffers.push(name);
+            }
+            NativeParameterKind::DirectVector(vector) => {
+                let name = escape(vector.name().as_str(), version)?;
+                self.setup.push(format!(
+                    "if ({name} == null) throw new IllegalArgumentException(\"BoltFFI array argument was null\");"
+                ));
+                self.pinned(index, &name);
+            }
+            NativeParameterKind::Record(record) => {
+                let name = escape(record.name().as_str(), version)?;
+                let size = record_size(record.c_type().as_str(), records)?;
+                self.setup.push(format!(
+                    "long __boltffiAddress{index} = BoltFfiStatic.address({name}, {size});"
+                ));
+                self.argument("long", format!("__boltffiAddress{index}"));
+                self.buffers.push(name);
+            }
+            NativeParameterKind::Callback(_)
+            | NativeParameterKind::Closure(_)
+            | NativeParameterKind::Continuation(_) => {
+                self.argument("long", escape(parameter.name().as_str(), version)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn declaration(&self) -> String {
+        let returns = match self.channel {
+            ShimReturn::Void => "void",
+            ShimReturn::Value(jni) => java_carrier(jni),
+            ShimReturn::Code => "int",
+            ShimReturn::Words => POINTER,
+        };
+        cfunction(&self.shim, returns, &self.types)
+    }
+
+    /// Renders the call and leaves its result in `result`, when it has one.
+    fn render_call(&self, result: &str) -> Vec<String> {
+        let call = format!("StaticCalls.{}({});", self.shim, self.arguments.join(", "));
+        let ty = match self.channel {
+            ShimReturn::Void => None,
+            ShimReturn::Value(jni) => Some(java_carrier(jni)),
+            ShimReturn::Code => Some("int"),
+            ShimReturn::Words => Some(POINTER),
+        };
+        let mut lines = self.setup.clone();
+        if self.pins.is_empty() {
+            lines.push(match ty {
+                Some(ty) => format!("{ty} {result} = {call}"),
+                None => call,
+            });
+        } else {
+            if let Some(ty) = ty {
+                lines.push(format!("{ty} {result};"));
+            }
+            let pins = self
+                .pins
+                .iter()
+                .map(|(pin, array)| format!("{PINNED} {pin} = BoltFfiStatic.pin({array})"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            lines.push(format!("try ({pins}) {{"));
+            lines.push(match ty {
+                Some(_) => format!("    {result} = {call}"),
+                None => format!("    {call}"),
+            });
+            lines.push("}".to_owned());
+        }
+        lines.extend(
+            self.buffers
+                .iter()
+                .map(|buffer| format!("BoltFfiStatic.keepAlive({buffer});")),
+        );
+        lines
+    }
+
+    /// Adds the native owner methods and the `@CFunction` behind them.
+    fn push_wrappers(
+        &self,
+        method: &NativeJavaMethod,
+        returns: &NativeReturn,
+        records: &RecordSizes,
+        code: &mut StaticJavaCode,
+    ) -> Result<()> {
+        code.native_methods
+            .push(method.render_static_native_body(&self.render(returns, records, false)?)?);
+        if matches!(success_of(returns), NativeReturn::Bytes) {
+            code.native_methods
+                .push(method.render_borrowed_native_body(&self.render(returns, records, true)?)?);
+        }
+        code.static_calls.push(self.declaration());
+        Ok(())
+    }
+
+    fn render(
+        &self,
+        returns: &NativeReturn,
+        records: &RecordSizes,
+        borrowed: bool,
+    ) -> Result<Vec<String>> {
+        let mut lines = Vec::new();
+        let success = success_of(returns);
+        // Allocated up front: nothing may allocate between the call and the
+        // copy out of the thread-local result block.
+        if let Some(size) = inline_record_size(success, records)? {
+            lines.push(format!("byte[] __boltffiRecord = new byte[{size}];"));
+        }
+        match self.channel {
+            ShimReturn::Void => lines.extend(self.render_call("")),
+            ShimReturn::Value(jni) => {
+                lines.extend(self.render_call("__boltffiResult"));
+                lines.push(format!("return {};", from_carrier("__boltffiResult", jni)));
+            }
+            ShimReturn::Code => {
+                lines.extend(self.render_call("__boltffiOutcome"));
+                self.render_failures(returns, &mut lines);
+            }
+            ShimReturn::Words => {
+                lines.extend(self.render_call("__boltffiOut"));
+                lines.push(format!("long __boltffiOutcome = {};", result_word(0)));
+                self.render_failures(returns, &mut lines);
+                if borrowed {
+                    lines.push("return BoltFfiBuffer.receive(__boltffiOut);".to_owned());
+                } else {
+                    render_success(success, records, &mut lines)?;
+                }
+            }
+        }
+        Ok(lines)
+    }
+
+    fn render_failures(&self, returns: &NativeReturn, lines: &mut Vec<String>) {
+        lines.push("if (__boltffiOutcome != 0) {".to_owned());
+        if self.rejects_callback {
+            lines.push(format!(
+                "    if (__boltffiOutcome == {ERROR_INVALID_CALLBACK}) throw new RuntimeException(\"BoltFFI callback handle was null or invalid\");"
+            ));
+        }
+        if matches!(returns, NativeReturn::Fallible(_)) {
+            lines.push(
+                "    if (__boltffiOutcome == 1) throw new BoltFfiErrorBufferException(BoltFfiBuffer.take(__boltffiOut));"
+                    .to_owned(),
+            );
+            lines.push(
+                "    throw new RuntimeException(\"BoltFFI rejected the call arguments\");"
+                    .to_owned(),
+            );
+        } else {
+            lines.push("    throw new RuntimeException(\"BoltFFI call failed\");".to_owned());
+        }
+        lines.push("}".to_owned());
+    }
+}
+
+fn success_of(returns: &NativeReturn) -> &NativeReturn {
+    match returns {
+        NativeReturn::Fallible(fallible) => fallible.success(),
+        _ => returns,
+    }
+}
+
+fn record_size(c_type: &str, records: &RecordSizes) -> Result<u64> {
+    records
+        .get(c_type)
+        .copied()
+        .ok_or(Error::BrokenBridgeContract {
+            bridge: "java-graalvm",
+            invariant: "direct record type has no known size",
+        })
+}
+
+/// Size of a record returned inside the thread-local result block.
+fn inline_record_size(returns: &NativeReturn, records: &RecordSizes) -> Result<Option<u64>> {
+    match returns {
+        NativeReturn::Record(record) => record_size(record.c_type().as_str(), records)
+            .map(|size| (size <= INLINE_RECORD_BYTES).then_some(size)),
+        _ => Ok(None),
+    }
+}
+
+fn render_success(
+    returns: &NativeReturn,
+    records: &RecordSizes,
+    lines: &mut Vec<String>,
+) -> Result<()> {
+    match returns {
+        NativeReturn::Void | NativeReturn::Status | NativeReturn::Deferred(_) => {}
+        NativeReturn::Value(scalar) => lines.push(format!(
+            "return {};",
+            decode_java_scalar(&result_word(1), scalar.jni_type())
+        )),
+        NativeReturn::Option(option) => {
+            let element = option.element();
+            lines.push(format!("if ({} == 0L) return null;", result_word(1)));
+            lines.push(format!("long __boltffiValue = {};", result_word(2)));
+            lines.push(format!(
+                "return new {}[] {{ {} }};",
+                primitive_name(element),
+                decode_java_scalar("__boltffiValue", element)
+            ));
+        }
+        NativeReturn::Record(_) if inline_record_size(returns, records)?.is_some() => {
+            lines.push(format!(
+                "BoltFfiStatic.copyFromNative(__boltffiOut.rawValue() + {}L, __boltffiRecord);",
+                RESULT_HEADER_WORDS * 8
+            ));
+            lines.push("return __boltffiRecord;".to_owned());
+        }
+        NativeReturn::Bytes | NativeReturn::Record(_) | NativeReturn::StatusWriteback(_) => {
+            lines.push("return BoltFfiBuffer.take(__boltffiOut);".to_owned());
+        }
+        NativeReturn::Callback(_) => lines.push(format!("return {};", result_word(1))),
+        NativeReturn::Fallible(_) | NativeReturn::Closure(_) => {
+            return Err(Error::UnsupportedTarget {
+                target: "java-graalvm",
+                shape: "closure returns are not supported yet",
+            });
+        }
+    }
+    Ok(())
 }
 
 fn render_callback_handle_natives(
     library: &str,
     bridge: &dyn JavaBridge,
+    records: &RecordSizes,
     version: JavaVersion,
     code: &mut StaticJavaCode,
 ) -> Result<()> {
-    let free = free_buf_shim_name(library);
-    let free_lambda = format!(
-        "(boltffiPtr, boltffiLen, boltffiCap, boltffiAlign) -> StaticCalls.{free}(boltffiPtr, boltffiLen, boltffiCap, boltffiAlign)"
-    );
     for registration in bridge.callbacks() {
         for method in registration.handle_methods() {
             if render_c_callback_handle_shim(library, method).is_err() {
                 continue;
             }
             let shim = callback_handle_method_shim_name(library, method.method().as_str());
-            let body = render_callback_handle_body(library, method, &shim, &free_lambda, version)?;
+            let mut call = Downcall::new(shim, ShimReturn::select(method.returns(), true));
+            call.rejects_callback = true;
+            call.argument("long", escape("handle", version)?);
+            if let Some(completion) = method.completion() {
+                call.argument("long", escape(completion.context().as_str(), version)?);
+            }
+            for (index, parameter) in method.parameters().iter().enumerate() {
+                call.parameter(index, parameter, records, version)?;
+            }
             let java_method = NativeJavaMethod::from_callback_handle_method(method, version)?;
-            code.native_methods
-                .push(java_method.render_static_native_body(&body)?);
-            code.static_calls
-                .push(NativeJavaMethod::render_static_uniform_declaration(&shim));
+            call.push_wrappers(&java_method, method.returns(), records, code)?;
         }
     }
     if let Some(lifecycle) = bridge.callback_handle_lifecycle() {
@@ -131,78 +487,23 @@ fn render_callback_handle_natives(
                     .push(method.render_static_native_body(&[format!(
                         "return StaticCalls.{clone_shim}(handle);"
                     )])?);
-                code.static_calls.push(format!(
-                    "    @org.graalvm.nativeimage.c.function.CFunction(\"{clone_shim}\") static native long {clone_shim}(long handle);"
-                ));
+                code.static_calls
+                    .push(cfunction(&clone_shim, "long", &["long"]));
             } else {
                 code.native_methods
                     .push(method.render_static_native_body(&[format!(
                         "StaticCalls.{release_shim}(handle);"
                     )])?);
-                code.static_calls.push(format!(
-                    "    @org.graalvm.nativeimage.c.function.CFunction(\"{release_shim}\") static native void {release_shim}(long handle);"
-                ));
+                code.static_calls
+                    .push(cfunction(&release_shim, "void", &["long"]));
             }
         }
     }
     Ok(())
 }
 
-fn render_callback_handle_body(
-    library: &str,
-    method: &crate::bridge::jni::CallbackHandleMethod,
-    shim: &str,
-    free_lambda: &str,
-    version: JavaVersion,
-) -> Result<Vec<String>> {
-    let _ = library;
-    let mut parameter_words_total = 0usize;
-    for parameter in method.parameters() {
-        parameter_words_total += parameter_words(parameter);
-    }
-    let completion_word = 1 + parameter_words_total;
-    let args_words = completion_word + usize::from(method.completion().is_some());
-    let mut lines = vec![
-        format!("long[] __boltffiArgs = new long[{args_words}];"),
-        format!("long[] __boltffiOut = new long[{OUT_WORDS}];"),
-        "java.util.ArrayList<org.graalvm.nativeimage.PinnedObject> __boltffiPins = new java.util.ArrayList<>();".to_owned(),
-        "try {".to_owned(),
-        "    org.graalvm.nativeimage.PinnedObject __boltffiArgsPin = org.graalvm.nativeimage.PinnedObject.create(__boltffiArgs);".to_owned(),
-        "    __boltffiPins.add(__boltffiArgsPin);".to_owned(),
-        "    org.graalvm.nativeimage.PinnedObject __boltffiOutPin = org.graalvm.nativeimage.PinnedObject.create(__boltffiOut);".to_owned(),
-        "    __boltffiPins.add(__boltffiOutPin);".to_owned(),
-    ];
-    let handle_name = escape("handle", version)?;
-    lines.push(format!("    __boltffiArgs[0] = {handle_name};"));
-    let mut post_call = Vec::new();
-    let mut word = 1usize;
-    for (index, parameter) in method.parameters().iter().enumerate() {
-        render_parameter(parameter, index, word, version, &mut lines, &mut post_call)?;
-        word += parameter_words(parameter);
-    }
-    if let Some(completion) = method.completion() {
-        let name = escape(completion.context().as_str(), version)?;
-        lines.push(format!("    __boltffiArgs[{completion_word}] = {name};"));
-    }
-    lines.push(format!(
-        "    StaticCalls.{shim}(BoltFfiStatic.pointer(__boltffiArgsPin), BoltFfiStatic.pointer(__boltffiOutPin));"
-    ));
-    for statement in post_call {
-        lines.push(format!("    {statement}"));
-    }
-    lines.push(format!(
-        "    if (__boltffiOut[0] == {ERROR_INVALID_CALLBACK}L) throw new RuntimeException(\"BoltFFI callback handle was null or invalid\");"
-    ));
-    let mut result_lines = Vec::new();
-    render_result(method.returns(), free_lambda, &mut result_lines)?;
-    for line in result_lines {
-        lines.push(format!("    {line}"));
-    }
-    lines.push("} finally {".to_owned());
-    lines.push("    for (org.graalvm.nativeimage.PinnedObject __boltffiPin : __boltffiPins) __boltffiPin.close();".to_owned());
-    lines.push("}".to_owned());
-    Ok(lines)
-}
+/// Largest stream batch received in a pinned heap block instead of `malloc`.
+const PINNED_BATCH_BYTES: u64 = 65536;
 
 fn render_direct_batches(
     library: &str,
@@ -216,48 +517,43 @@ fn render_direct_batches(
         }
         let shim = stream_batch_shim_name(library, batch.c_function().name());
         let item_size = batch.item_size();
-        let body = vec![
+        let receive = |buffer: &str| {
+            [
+                format!("    long __boltffiCount = StaticCalls.{shim}(subscription, {buffer}, maxCount);"),
+                "    if (__boltffiCount < 0L || __boltffiCount > maxCount) throw new RuntimeException(\"BoltFFI stream returned more items than requested\");".to_owned(),
+                format!("    return BoltFfiStatic.readNativeBytes({buffer}, __boltffiCount * {item_size}L);"),
+            ]
+        };
+        let mut body = vec![
             "if (maxCount < 0L) throw new IllegalArgumentException(\"BoltFFI stream batch size was negative\");".to_owned(),
             format!(
-                "if (maxCount != 0L && maxCount > (java.lang.Long.MAX_VALUE / {item_size}L)) throw new RuntimeException(\"BoltFFI stream batch allocation is too large\");"
+                "if (maxCount > (long) Integer.MAX_VALUE / {item_size}L) throw new RuntimeException(\"BoltFFI stream batch allocation is too large\");"
             ),
-            format!("long __boltffiByteCapacity = maxCount * {item_size}L;"),
-            "if (__boltffiByteCapacity > (long) Integer.MAX_VALUE) throw new RuntimeException(\"BoltFFI stream batch allocation is too large\");".to_owned(),
-            "long __boltffiBuffer = 0L;".to_owned(),
-            "if (__boltffiByteCapacity != 0L) {".to_owned(),
-            "    org.graalvm.nativeimage.c.type.CCharPointer __boltffiRaw = org.graalvm.nativeimage.UnmanagedMemory.malloc((int) __boltffiByteCapacity);".to_owned(),
-            "    if (__boltffiRaw.isNull()) throw new RuntimeException(\"failed to allocate BoltFFI stream batch buffer\");".to_owned(),
-            "    __boltffiBuffer = __boltffiRaw.rawValue();".to_owned(),
-            "}".to_owned(),
-            "try {".to_owned(),
-            "    long[] __boltffiArgs = new long[3];".to_owned(),
-            "    long[] __boltffiOut = new long[8];".to_owned(),
-            "    java.util.ArrayList<org.graalvm.nativeimage.PinnedObject> __boltffiPins = new java.util.ArrayList<>();".to_owned(),
-            "    try {".to_owned(),
-            "        org.graalvm.nativeimage.PinnedObject __boltffiArgsPin = org.graalvm.nativeimage.PinnedObject.create(__boltffiArgs);".to_owned(),
-            "        __boltffiPins.add(__boltffiArgsPin);".to_owned(),
-            "        org.graalvm.nativeimage.PinnedObject __boltffiOutPin = org.graalvm.nativeimage.PinnedObject.create(__boltffiOut);".to_owned(),
-            "        __boltffiPins.add(__boltffiOutPin);".to_owned(),
-            "        __boltffiArgs[0] = subscription;".to_owned(),
-            "        __boltffiArgs[1] = maxCount;".to_owned(),
-            "        __boltffiArgs[2] = __boltffiBuffer;".to_owned(),
-            format!("        StaticCalls.{shim}(BoltFfiStatic.pointer(__boltffiArgsPin), BoltFfiStatic.pointer(__boltffiOutPin));"),
-            format!("        if (__boltffiOut[0] == {ERROR_STREAM_OVERFLOW}L) throw new RuntimeException(\"BoltFFI stream returned more items than requested\");"),
-            "        long __boltffiCount = __boltffiOut[1];".to_owned(),
-            format!("        long __boltffiByteLen = __boltffiCount * {item_size}L;"),
-            "        return BoltFfiStatic.readNativeBytes(__boltffiBuffer, __boltffiByteLen);".to_owned(),
-            "    } finally {".to_owned(),
-            "        for (org.graalvm.nativeimage.PinnedObject __boltffiPin : __boltffiPins) __boltffiPin.close();".to_owned(),
-            "    }".to_owned(),
-            "} finally {".to_owned(),
-            "    if (__boltffiBuffer != 0L) org.graalvm.nativeimage.UnmanagedMemory.free(org.graalvm.word.WordFactory.pointer(__boltffiBuffer));".to_owned(),
-            "}".to_owned(),
+            format!("int __boltffiCapacity = (int) (maxCount * {item_size}L);"),
+            format!("if (__boltffiCapacity <= {PINNED_BATCH_BYTES}) {{"),
+            // `long[]` storage is aligned for every direct item type.
+            format!("    try ({PINNED} __boltffiPin = BoltFfiStatic.pin(new long[(__boltffiCapacity + 7) >>> 3])) {{"),
+            "        long __boltffiBuffer = BoltFfiStatic.address(__boltffiPin);".to_owned(),
         ];
+        body.extend(receive("__boltffiBuffer").map(|line| format!("    {line}")));
+        body.extend([
+            "    }".to_owned(),
+            "}".to_owned(),
+            format!("{POINTER} __boltffiRaw = org.graalvm.nativeimage.UnmanagedMemory.malloc(__boltffiCapacity);"),
+            "if (__boltffiRaw.isNull()) throw new RuntimeException(\"failed to allocate BoltFFI stream batch buffer\");".to_owned(),
+            "try {".to_owned(),
+        ]);
+        body.extend(receive("__boltffiRaw.rawValue()"));
+        body.extend([
+            "} finally {".to_owned(),
+            "    org.graalvm.nativeimage.UnmanagedMemory.free(__boltffiRaw);".to_owned(),
+            "}".to_owned(),
+        ]);
         let java_method = NativeJavaMethod::from_direct_stream_batch(batch, version)?;
         code.native_methods
             .push(java_method.render_static_native_body(&body)?);
         code.static_calls
-            .push(NativeJavaMethod::render_static_uniform_declaration(&shim));
+            .push(cfunction(&shim, "long", &["long", "long", "long"]));
     }
     Ok(())
 }
@@ -283,137 +579,68 @@ fn render_completion_natives(
             shape: "callback completion invoker has no failure method",
         })?;
         let success_shim = completion_shim_name(library, invoker.success_method().as_str());
-        let success_body = render_completion_success_body(invoker, &success_shim)?;
+        let call = completion_success_call(invoker, success_shim);
         code.native_methods
-            .push(success.render_static_native_body(&success_body)?);
-        code.static_calls
-            .push(NativeJavaMethod::render_static_uniform_declaration(
-                &success_shim,
-            ));
+            .push(success.render_static_native_body(&call.render_call(""))?);
+        code.static_calls.push(call.declaration());
         let failure_shim = completion_shim_name(library, invoker.failure_method().as_str());
-        let failure_body = render_completion_failure_body(invoker, &failure_shim);
+        let call = completion_failure_call(invoker, failure_shim);
         code.native_methods
-            .push(failure.render_static_native_body(&failure_body)?);
-        code.static_calls
-            .push(NativeJavaMethod::render_static_uniform_declaration(
-                &failure_shim,
-            ));
+            .push(failure.render_static_native_body(&call.render_call(""))?);
+        code.static_calls.push(call.declaration());
     }
     Ok(())
 }
 
-fn completion_payload_words(payload: &CallbackCompletionPayload) -> usize {
-    match payload.value() {
-        CallbackCompletionPayloadValue::Scalar(_)
-        | CallbackCompletionPayloadValue::CallbackHandle => 1,
-        CallbackCompletionPayloadValue::Option(_)
-        | CallbackCompletionPayloadValue::Bytes
-        | CallbackCompletionPayloadValue::Record => 2,
-    }
+fn completion_call(shim: String) -> Downcall {
+    let mut call = Downcall::new(shim, ShimReturn::Void);
+    call.argument("long", "callback".to_owned());
+    call.argument("long", "context".to_owned());
+    call
 }
 
-fn render_completion_success_body(
-    invoker: &CallbackCompletionInvoker,
-    shim: &str,
-) -> Result<Vec<String>> {
-    let payload = invoker.payload();
-    let args_words = 2 + payload.map(completion_payload_words).unwrap_or(0);
-    let mut lines = vec![
-        format!("long[] __boltffiArgs = new long[{args_words}];"),
-        "long[] __boltffiOut = new long[8];".to_owned(),
-        "java.util.ArrayList<org.graalvm.nativeimage.PinnedObject> __boltffiPins = new java.util.ArrayList<>();".to_owned(),
-        "try {".to_owned(),
-        "    org.graalvm.nativeimage.PinnedObject __boltffiArgsPin = org.graalvm.nativeimage.PinnedObject.create(__boltffiArgs);".to_owned(),
-        "    __boltffiPins.add(__boltffiArgsPin);".to_owned(),
-        "    org.graalvm.nativeimage.PinnedObject __boltffiOutPin = org.graalvm.nativeimage.PinnedObject.create(__boltffiOut);".to_owned(),
-        "    __boltffiPins.add(__boltffiOutPin);".to_owned(),
-        "    __boltffiArgs[0] = callback;".to_owned(),
-        "    __boltffiArgs[1] = context;".to_owned(),
-    ];
-    if let Some(payload) = payload {
-        match payload.value() {
-            CallbackCompletionPayloadValue::Scalar(jni) => {
-                lines.push(format!(
-                    "    __boltffiArgs[2] = {};",
-                    encode_java_scalar("result", jni)
-                ));
-            }
-            CallbackCompletionPayloadValue::Option(element) => {
-                lines.push("    if (result != null) {".to_owned());
-                lines.push("        __boltffiArgs[2] = 1L;".to_owned());
-                lines.push(format!(
-                    "        __boltffiArgs[3] = {};",
-                    encode_java_scalar("result[0]", element)
-                ));
-                lines.push("    }".to_owned());
-            }
-            CallbackCompletionPayloadValue::Bytes | CallbackCompletionPayloadValue::Record => {
-                lines.push(
-                    "    if (result == null) throw new RuntimeException(\"BoltFFI byte array return was null\");"
-                        .to_owned(),
-                );
-                lines.push("    if (result.length != 0) {".to_owned());
-                lines.push(
-                    "        org.graalvm.nativeimage.PinnedObject __boltffiResultPin = org.graalvm.nativeimage.PinnedObject.create(result);"
-                        .to_owned(),
-                );
-                lines.push("        __boltffiPins.add(__boltffiResultPin);".to_owned());
-                lines.push(
-                    "        __boltffiArgs[2] = BoltFfiStatic.address(__boltffiResultPin);"
-                        .to_owned(),
-                );
-                lines.push("    } else {".to_owned());
-                lines.push("        __boltffiArgs[2] = 0L;".to_owned());
-                lines.push("    }".to_owned());
-                lines.push("    __boltffiArgs[3] = (long) result.length;".to_owned());
-            }
-            CallbackCompletionPayloadValue::CallbackHandle => {
-                lines.push("    __boltffiArgs[2] = result;".to_owned());
-            }
+fn completion_success_call(invoker: &CallbackCompletionInvoker, shim: String) -> Downcall {
+    let mut call = completion_call(shim);
+    match invoker.payload().map(CallbackCompletionPayload::value) {
+        None => {}
+        Some(CallbackCompletionPayloadValue::Scalar(jni)) => {
+            call.argument(java_carrier(jni), to_carrier("result", jni));
+        }
+        Some(CallbackCompletionPayloadValue::Option(element)) => {
+            call.argument("int", "result != null ? 1 : 0".to_owned());
+            let value = match element {
+                JniType::Boolean => "(result[0] ? 1 : 0)",
+                _ => "result[0]",
+            };
+            call.argument(
+                java_carrier(element),
+                format!("result != null ? {value} : 0"),
+            );
+        }
+        Some(CallbackCompletionPayloadValue::Bytes | CallbackCompletionPayloadValue::Record) => {
+            call.setup.push(
+                "if (result == null) throw new RuntimeException(\"BoltFFI byte array return was null\");"
+                    .to_owned(),
+            );
+            call.pinned(0, "result");
+        }
+        Some(CallbackCompletionPayloadValue::CallbackHandle) => {
+            call.argument("long", "result".to_owned());
         }
     }
-    lines.push(format!(
-        "    StaticCalls.{shim}(BoltFfiStatic.pointer(__boltffiArgsPin), BoltFfiStatic.pointer(__boltffiOutPin));"
-    ));
-    lines.push("} finally {".to_owned());
-    lines.push("    for (org.graalvm.nativeimage.PinnedObject __boltffiPin : __boltffiPins) __boltffiPin.close();".to_owned());
-    lines.push("}".to_owned());
-    Ok(lines)
+    call
 }
 
-fn render_completion_failure_body(invoker: &CallbackCompletionInvoker, shim: &str) -> Vec<String> {
-    let needs_error = invoker.fallible().is_some()
-        || invoker
-            .payload()
-            .is_some_and(CallbackCompletionPayload::is_bytes);
-    let mut lines = vec![
-        "long[] __boltffiArgs = new long[6];".to_owned(),
-        "long[] __boltffiOut = new long[8];".to_owned(),
-        "java.util.ArrayList<org.graalvm.nativeimage.PinnedObject> __boltffiPins = new java.util.ArrayList<>();".to_owned(),
-        "try {".to_owned(),
-        "    org.graalvm.nativeimage.PinnedObject __boltffiArgsPin = org.graalvm.nativeimage.PinnedObject.create(__boltffiArgs);".to_owned(),
-        "    __boltffiPins.add(__boltffiArgsPin);".to_owned(),
-        "    org.graalvm.nativeimage.PinnedObject __boltffiOutPin = org.graalvm.nativeimage.PinnedObject.create(__boltffiOut);".to_owned(),
-        "    __boltffiPins.add(__boltffiOutPin);".to_owned(),
-        "    __boltffiArgs[0] = callback;".to_owned(),
-        "    __boltffiArgs[1] = context;".to_owned(),
-    ];
-    if needs_error {
-        lines.push(
-            "    long[] __boltffiErrorFields = __boltffiCallbackError(exception);".to_owned(),
-        );
-        lines.push("    __boltffiArgs[2] = __boltffiErrorFields[0];".to_owned());
-        lines.push("    __boltffiArgs[3] = __boltffiErrorFields[1];".to_owned());
-        lines.push("    __boltffiArgs[4] = __boltffiErrorFields[2];".to_owned());
-        lines.push("    __boltffiArgs[5] = __boltffiErrorFields[3];".to_owned());
+fn completion_failure_call(invoker: &CallbackCompletionInvoker, shim: String) -> Downcall {
+    let mut call = completion_call(shim);
+    if completion_failure_carries_error(invoker) {
+        call.setup
+            .push("long[] __boltffiError = __boltffiCallbackError(exception);".to_owned());
+        for index in 0..4 {
+            call.argument("long", format!("__boltffiError[{index}]"));
+        }
     }
-    lines.push(format!(
-        "    StaticCalls.{shim}(BoltFfiStatic.pointer(__boltffiArgsPin), BoltFfiStatic.pointer(__boltffiOutPin));"
-    ));
-    lines.push("} finally {".to_owned());
-    lines.push("    for (org.graalvm.nativeimage.PinnedObject __boltffiPin : __boltffiPins) __boltffiPin.close();".to_owned());
-    lines.push("}".to_owned());
-    lines
+    call
 }
 
 fn needs_callback_error_helper(bridge: &dyn JavaBridge) -> bool {
@@ -426,36 +653,60 @@ fn needs_callback_error_helper(bridge: &dyn JavaBridge) -> bool {
         .closures()
         .iter()
         .any(|closure| closure.fallible().is_some())
-        || bridge.callback_completions().iter().any(|invoker| {
-            invoker.fallible().is_some()
-                || invoker.payload().is_some_and(|payload| payload.is_bytes())
-        })
+        || bridge
+            .callback_completions()
+            .iter()
+            .any(completion_failure_carries_error)
 }
 
-fn render_encode_buffer_helper(shim: &str) -> String {
+/// Renders the helper that hands Java bytes to Rust in a buffer Rust owns.
+fn render_buffer_helper(alloc: &str) -> String {
     format!(
-        r#"    private static long[] __boltffiEncodeBuffer(byte[] bytes) {{
-        return BoltFfiStatic.encodeBuffer(bytes, (data, length, out) -> StaticCalls.{shim}(data, length, out));
+        r#"    /** Writes small results into the caller's block, where C reads them. */
+    private static void __boltffiReturnBuffer(byte[] bytes, long target) {{
+        if (bytes == null || bytes.length > {INLINE_BUFFER_BYTES}) {{
+            __boltffiGiveBuffer(bytes, target, 1);
+            return;
+        }}
+        BoltFfiStatic.writeWord(target, 2, bytes.length);
+        BoltFfiStatic.writeNativeBytes(target + 64L, bytes);
+    }}
+
+    private static void __boltffiGiveBuffer(byte[] bytes, long target, int word) {{
+        if (bytes == null) throw new RuntimeException("BoltFFI byte array return was null");
+        org.graalvm.word.Pointer buffer = StaticCalls.{alloc}(bytes.length);
+        long pointer = buffer.readLong(8);
+        BoltFfiStatic.writeWord(target, word, pointer);
+        BoltFfiStatic.writeWord(target, word + 1, buffer.readLong(16));
+        BoltFfiStatic.writeWord(target, word + 2, buffer.readLong(24));
+        BoltFfiStatic.writeWord(target, word + 3, buffer.readLong(32));
+        BoltFfiStatic.writeNativeBytes(pointer, bytes);
     }}"#
     )
 }
 
-fn render_callback_error_helper(buf_from_bytes: &str, callback_error_buf: &str) -> String {
+fn render_callback_error_helper(callback_error_buf: &str) -> String {
     format!(
         r#"    private static long[] __boltffiCallbackError(Throwable error) {{
-        if (error instanceof BoltFfiErrorBufferException) {{
-            byte[] bytes = ((BoltFfiErrorBufferException) error).bytes();
-            return BoltFfiStatic.encodeBuffer(bytes, (data, length, out) -> StaticCalls.{buf_from_bytes}(data, length, out));
+        long[] fields = new long[4];
+        try ({PINNED} target = BoltFfiStatic.pin(fields)) {{
+            if (error instanceof BoltFfiErrorBufferException) {{
+                __boltffiGiveBuffer(((BoltFfiErrorBufferException) error).bytes(), BoltFfiStatic.address(target), 0);
+                return fields;
+            }}
+            byte[] message;
+            try {{
+                message = error == null
+                    ? new byte[0]
+                    : error.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            }} catch (Throwable ignored) {{
+                message = "foreign callback failed".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            }}
+            try ({PINNED} data = BoltFfiStatic.pin(message)) {{
+                StaticCalls.{callback_error_buf}(BoltFfiStatic.address(data), message.length, BoltFfiStatic.address(target));
+            }}
         }}
-        byte[] message;
-        try {{
-            message = error == null
-                ? new byte[0]
-                : error.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        }} catch (Throwable ignored) {{
-            message = "foreign callback failed".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        }}
-        return BoltFfiStatic.encodeBuffer(message, (data, length, out) -> StaticCalls.{callback_error_buf}(data, length, out));
+        return fields;
     }}"#
     )
 }
@@ -530,7 +781,7 @@ fn render_upcall_entries(
                     registration,
                     method.slot().as_str(),
                 );
-                let body = render_callback_handle_completion_body(class, completion, library)?;
+                let body = render_callback_handle_completion_body(class, completion)?;
                 code.native_methods.push(render_entrypoint(&entry, &body));
             }
         }
@@ -595,7 +846,6 @@ fn render_entrypoint(entry: &str, body: &[String]) -> String {
 fn render_callback_handle_completion_body(
     class: &str,
     completion: &crate::bridge::jni::CallbackHandleCompletion,
-    library: &str,
 ) -> Result<Vec<String>> {
     let success = completion.success_method().as_str();
     let failure = completion.failure_method().as_str();
@@ -632,7 +882,6 @@ fn render_callback_handle_completion_body(
                 format!("{class}.{success}(__boltffiContext, __boltffiResult);")
             }
             CallbackCompletionPayloadValue::Bytes => {
-                let free = free_buf_shim_name(library);
                 lines.push(
                     "    long __boltffiPointer = BoltFfiStatic.readWord(__boltffiArgsPtr, 2);"
                         .to_owned(),
@@ -649,9 +898,10 @@ fn render_callback_handle_completion_body(
                     "    long __boltffiAlign = BoltFfiStatic.readWord(__boltffiArgsPtr, 5);"
                         .to_owned(),
                 );
-                lines.push(format!(
-                    "    byte[] __boltffiResult = BoltFfiStatic.readBuffer(__boltffiPointer, __boltffiLength, __boltffiCapacity, __boltffiAlign, (p, l, c, a) -> StaticCalls.{free}(p, l, c, a));"
-                ));
+                lines.push(
+                    "    byte[] __boltffiResult = new BoltFfiBuffer(__boltffiPointer, __boltffiLength, __boltffiCapacity, __boltffiAlign).take();"
+                        .to_owned(),
+                );
                 format!("{class}.{success}(__boltffiContext, __boltffiResult);")
             }
             CallbackCompletionPayloadValue::Record => {
@@ -929,7 +1179,7 @@ fn render_upcall_call_body(
     lines.append(&mut statements);
     if transfers_classes {
         lines.push(
-            "java.nio.ByteBuffer __boltffiClassDelivery = java.nio.ByteBuffer.allocateDirect(1);"
+            "java.nio.ByteBuffer __boltffiClassDelivery = BoltFfiStatic.allocateDirect(1);"
                 .to_owned(),
         );
         call_args.push("__boltffiClassDelivery".to_owned());
@@ -1028,14 +1278,8 @@ fn write_java_success(
         }
         JvmMethodReturn::Bytes { .. } => {
             lines.push(format!(
-                "    long[] __boltffiBuffer = __boltffiEncodeBuffer({result});"
+                "    __boltffiReturnBuffer({result}, __boltffiOutPtr);"
             ));
-            for index in 0..4 {
-                lines.push(format!(
-                    "    BoltFfiStatic.writeWord(__boltffiOutPtr, {}, __boltffiBuffer[{index}]);",
-                    index + 1
-                ));
-            }
         }
         JvmMethodReturn::Record { .. } => {
             lines.push(format!(
@@ -1217,262 +1461,4 @@ fn primitive_name(jni: JniType) -> &'static str {
         Primitive::Float => "float",
         Primitive::Double => "double",
     }
-}
-
-fn render_native_body(
-    library: &str,
-    method: &NativeMethod,
-    version: JavaVersion,
-) -> Result<Vec<String>> {
-    validate_method(method).map_err(|reason| Error::UnsupportedTarget {
-        target: "java-graalvm",
-        shape: reason,
-    })?;
-    let free = free_buf_shim_name(library);
-    let shim = shim_name(library, method.c_function().name());
-    let args_words = method_args_words(method);
-    let mut lines = Vec::new();
-    lines.push(format!("long[] __boltffiArgs = new long[{args_words}];"));
-    lines.push(format!("long[] __boltffiOut = new long[{OUT_WORDS}];"));
-    lines.push(
-        "java.util.ArrayList<org.graalvm.nativeimage.PinnedObject> __boltffiPins = new java.util.ArrayList<>();"
-            .to_owned(),
-    );
-    lines.push("try {".to_owned());
-    lines.push(
-        "    org.graalvm.nativeimage.PinnedObject __boltffiArgsPin = org.graalvm.nativeimage.PinnedObject.create(__boltffiArgs);"
-            .to_owned(),
-    );
-    lines.push("    __boltffiPins.add(__boltffiArgsPin);".to_owned());
-    lines.push(
-        "    org.graalvm.nativeimage.PinnedObject __boltffiOutPin = org.graalvm.nativeimage.PinnedObject.create(__boltffiOut);"
-            .to_owned(),
-    );
-    lines.push("    __boltffiPins.add(__boltffiOutPin);".to_owned());
-
-    let mut word = 0usize;
-    let mut post_call = Vec::new();
-    for (index, parameter) in method.parameters().iter().enumerate() {
-        render_parameter(parameter, index, word, version, &mut lines, &mut post_call)?;
-        word += parameter_words(parameter);
-    }
-    lines.push(format!(
-        "    StaticCalls.{shim}(BoltFfiStatic.pointer(__boltffiArgsPin), BoltFfiStatic.pointer(__boltffiOutPin));"
-    ));
-    for statement in post_call {
-        lines.push(format!("    {statement}"));
-    }
-    let free_lambda = format!(
-        "(boltffiPtr, boltffiLen, boltffiCap, boltffiAlign) -> StaticCalls.{free}(boltffiPtr, boltffiLen, boltffiCap, boltffiAlign)"
-    );
-    let mut result_lines = Vec::new();
-    render_result(method.returns(), &free_lambda, &mut result_lines)?;
-    for line in result_lines {
-        lines.push(format!("    {line}"));
-    }
-    lines.push("} finally {".to_owned());
-    lines.push(
-        "    for (org.graalvm.nativeimage.PinnedObject __boltffiPin : __boltffiPins) __boltffiPin.close();"
-            .to_owned(),
-    );
-    lines.push("}".to_owned());
-    Ok(lines)
-}
-
-fn render_parameter(
-    parameter: &NativeParameter,
-    index: usize,
-    word: usize,
-    version: JavaVersion,
-    lines: &mut Vec<String>,
-    post_call: &mut Vec<String>,
-) -> Result<()> {
-    match parameter.kind() {
-        NativeParameterKind::Scalar(scalar) => {
-            let name = escape(parameter.name().as_str(), version)?;
-            let expression = encode_java_scalar(&name, scalar.ty());
-            lines.push(format!("    __boltffiArgs[{word}] = {expression};"));
-        }
-        NativeParameterKind::Option(option) => {
-            let name = escape(option.name().as_str(), version)?;
-            let element = option.value().element();
-            let encoded = encode_java_scalar(&format!("{name}[0]"), element);
-            lines.push(format!("    if ({name} != null) {{"));
-            lines.push(format!("        __boltffiArgs[{word}] = 1L;"));
-            lines.push(format!("        __boltffiArgs[{}] = {encoded};", word + 1));
-            lines.push("    }".to_owned());
-        }
-        NativeParameterKind::Bytes(bytes) => {
-            let name = escape(bytes.name().as_str(), version)?;
-            let length = escape(bytes.length().as_str(), version)?;
-            let copy = format!("__boltffiBytes{index}");
-            let pin = format!("__boltffiBytesPin{index}");
-            lines.push(format!(
-                "    byte[] {copy} = BoltFfiStatic.readDirect({name}, {length});"
-            ));
-            lines.push(format!("    if ({copy}.length != 0) {{"));
-            lines.push(format!(
-                "        org.graalvm.nativeimage.PinnedObject {pin} = org.graalvm.nativeimage.PinnedObject.create({copy});"
-            ));
-            lines.push(format!("        __boltffiPins.add({pin});"));
-            lines.push(format!(
-                "        __boltffiArgs[{word}] = BoltFfiStatic.address({pin});"
-            ));
-            lines.push("    } else {".to_owned());
-            lines.push(format!("        __boltffiArgs[{word}] = 0L;"));
-            lines.push("    }".to_owned());
-            lines.push(format!(
-                "    __boltffiArgs[{}] = (long) {copy}.length;",
-                word + 1
-            ));
-            if matches!(bytes.slots(), ByteSlots::SpanMut) {
-                post_call.push(format!(
-                    "BoltFfiStatic.writeDirect({name}, {length}, {copy});"
-                ));
-            }
-        }
-        NativeParameterKind::DirectVector(vector) => {
-            let name = escape(vector.name().as_str(), version)?;
-            let pin = format!("__boltffiVectorPin{index}");
-            lines.push(format!(
-                "    if ({name} == null) throw new IllegalArgumentException(\"BoltFFI array argument was null\");"
-            ));
-            lines.push(format!("    if ({name}.length != 0) {{"));
-            lines.push(format!(
-                "        org.graalvm.nativeimage.PinnedObject {pin} = org.graalvm.nativeimage.PinnedObject.create({name});"
-            ));
-            lines.push(format!("        __boltffiPins.add({pin});"));
-            lines.push(format!(
-                "        __boltffiArgs[{word}] = BoltFfiStatic.address({pin});"
-            ));
-            lines.push("    } else {".to_owned());
-            lines.push(format!("        __boltffiArgs[{word}] = 0L;"));
-            lines.push("    }".to_owned());
-            lines.push(format!(
-                "    __boltffiArgs[{}] = (long) {name}.length;",
-                word + 1
-            ));
-        }
-        NativeParameterKind::Record(record) => {
-            let name = escape(record.name().as_str(), version)?;
-            let copy = format!("__boltffiRecord{index}");
-            let pin = format!("__boltffiRecordPin{index}");
-            lines.push(format!(
-                "    byte[] {copy} = BoltFfiStatic.copyDirectAll({name});"
-            ));
-            lines.push(format!("    if ({copy}.length != 0) {{"));
-            lines.push(format!(
-                "        org.graalvm.nativeimage.PinnedObject {pin} = org.graalvm.nativeimage.PinnedObject.create({copy});"
-            ));
-            lines.push(format!("        __boltffiPins.add({pin});"));
-            lines.push(format!(
-                "        __boltffiArgs[{word}] = BoltFfiStatic.address({pin});"
-            ));
-            lines.push("    } else {".to_owned());
-            lines.push(format!("        __boltffiArgs[{word}] = 0L;"));
-            lines.push("    }".to_owned());
-            lines.push(format!(
-                "    __boltffiArgs[{}] = (long) {copy}.length;",
-                word + 1
-            ));
-            if record.mutated() {
-                post_call.push(format!("BoltFfiStatic.writeDirect({name}, {copy});"));
-            }
-        }
-        NativeParameterKind::Callback(_)
-        | NativeParameterKind::Closure(_)
-        | NativeParameterKind::Continuation(_) => {
-            let name = escape(parameter.name().as_str(), version)?;
-            lines.push(format!("    __boltffiArgs[{word}] = {name};"));
-        }
-    }
-    Ok(())
-}
-
-fn render_result(returns: &NativeReturn, free_lambda: &str, lines: &mut Vec<String>) -> Result<()> {
-    match returns {
-        NativeReturn::Fallible(fallible) => {
-            lines.push("long __boltffiOutcome = __boltffiOut[0];".to_owned());
-            lines.push("if (__boltffiOutcome == 1L) {".to_owned());
-            lines.push(format!(
-                "    byte[] __boltffiError = BoltFfiStatic.readBuffer(__boltffiOut[1], __boltffiOut[2], __boltffiOut[3], __boltffiOut[4], {free_lambda});"
-            ));
-            lines.push("    throw new BoltFfiErrorBufferException(__boltffiError);".to_owned());
-            lines.push("}".to_owned());
-            lines.push("if (__boltffiOutcome != 0L) {".to_owned());
-            lines.push(
-                "    throw new RuntimeException(\"BoltFFI rejected the call arguments\");"
-                    .to_owned(),
-            );
-            lines.push("}".to_owned());
-            render_success(fallible.success(), free_lambda, lines)
-        }
-        _ => {
-            lines.push(format!(
-                "if (__boltffiOut[0] == {ERROR_CAPACITY}L) throw new IllegalArgumentException(\"BoltFFI direct buffer capacity was too small\");"
-            ));
-            let has_packed_buffer = matches!(
-                returns,
-                NativeReturn::Bytes | NativeReturn::Record(_) | NativeReturn::StatusWriteback(_)
-            );
-            lines.push("if (__boltffiOut[0] != 0L) {".to_owned());
-            if has_packed_buffer {
-                lines.push("    if (__boltffiOut[1] != 0L) {".to_owned());
-                lines.push(format!(
-                    "        BoltFfiStatic.readBuffer(__boltffiOut[1], __boltffiOut[2], __boltffiOut[3], __boltffiOut[4], {free_lambda});"
-                ));
-                lines.push("    }".to_owned());
-            }
-            lines.push("    throw new RuntimeException(\"BoltFFI call failed\");".to_owned());
-            lines.push("}".to_owned());
-            render_success(returns, free_lambda, lines)
-        }
-    }
-}
-
-fn render_success(
-    returns: &NativeReturn,
-    free_lambda: &str,
-    lines: &mut Vec<String>,
-) -> Result<()> {
-    match returns {
-        NativeReturn::Void | NativeReturn::Status | NativeReturn::Deferred(_) => {}
-        NativeReturn::Value(scalar) => {
-            lines.push(format!(
-                "return {};",
-                decode_java_scalar("__boltffiOut[1]", scalar.jni_type())
-            ));
-        }
-        NativeReturn::Option(option) => {
-            let element = option.element();
-            let primitive = primitive_name(element);
-            lines.push("if (__boltffiOut[1] == 0L) return null;".to_owned());
-            lines.push(format!(
-                "{primitive}[] __boltffiOptional = new {primitive}[1];"
-            ));
-            lines.push(format!(
-                "__boltffiOptional[0] = {};",
-                decode_java_scalar("__boltffiOut[2]", element)
-            ));
-            lines.push("return __boltffiOptional;".to_owned());
-        }
-        NativeReturn::Bytes | NativeReturn::Record(_) | NativeReturn::StatusWriteback(_) => {
-            lines.push(format!(
-                "return BoltFfiStatic.readBuffer(__boltffiOut[1], __boltffiOut[2], __boltffiOut[3], __boltffiOut[4], {free_lambda});"
-            ));
-        }
-        NativeReturn::Fallible(fallible) => {
-            return render_success(fallible.success(), free_lambda, lines);
-        }
-        NativeReturn::Callback(_) => {
-            lines.push("return __boltffiOut[1];".to_owned());
-        }
-        NativeReturn::Closure(_) => {
-            return Err(Error::UnsupportedTarget {
-                target: "java-graalvm",
-                shape: "closure returns are not supported yet",
-            });
-        }
-    }
-    Ok(())
 }

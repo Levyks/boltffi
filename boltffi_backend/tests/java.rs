@@ -4130,6 +4130,68 @@ fn temporary_directory(prefix: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{prefix}-{}-{nonce}", std::process::id()))
 }
 
+/// Returns the body of one generated `Native` method.
+fn native_method<'source>(module: &'source str, name: &str) -> &'source str {
+    let start = module
+        .match_indices(&format!(" {name}("))
+        .map(|(index, _)| index)
+        .find(|index| {
+            let line = module[..*index].rfind('\n').map_or(0, |line| line + 1);
+            module[line..*index].starts_with("    static ")
+        })
+        .unwrap_or_else(|| panic!("{name} is generated"));
+    let end = module[start..].find("\n    }").expect("method end");
+    &module[start..start + end]
+}
+
+#[test]
+fn graalvm_static_never_uses_stack_memory_for_results() {
+    // Native Image throws when `StackValue` runs on a virtual thread.
+    for source in [
+        PRIMITIVE_FUNCTIONS,
+        ENCODED_CALLBACKS,
+        ASYNC_FUNCTIONS,
+        STREAMS,
+        CLASSES,
+    ] {
+        let output = render_graalvm(source);
+        for file in output.files() {
+            assert!(!file.contents().contains("StackValue"));
+        }
+    }
+}
+
+#[test]
+fn graalvm_static_never_aliases_jdk_methods() {
+    // Native Image already substitutes some JDK methods, `reachabilityFence`
+    // among them. It registers classes by name, so a second alias of the same
+    // method fails the build for packages sorted after `com.oracle.svm`.
+    for source in [PRIMITIVE_FUNCTIONS, ENCODED_CALLBACKS, CLASSES] {
+        let output = render_graalvm(source);
+        for file in output.files() {
+            for alias in file.contents().split("annotate.Alias").skip(1) {
+                let member = alias.split(';').next().unwrap_or_default();
+                assert!(!member.contains('('), "aliased method: {member}");
+            }
+        }
+    }
+}
+
+#[test]
+fn graalvm_static_keeps_returning_rust_threads_attached_until_they_exit() {
+    let output = render_graalvm(CALLBACKS);
+    let shim = output
+        .files()
+        .iter()
+        .find(|file| file.path().as_path() == Path::new("graalvm/boltffi_graalvm.c"))
+        .expect("GraalVM static shim source")
+        .contents();
+    assert!(shim.contains("boltffi_graalvm_demo_create_exit_hook();"));
+    assert!(shim.contains(
+        "*owned = boltffi_graalvm_demo_thread_exiting || !boltffi_graalvm_demo_thread_returning || !boltffi_graalvm_demo_detach_at_exit();"
+    ));
+}
+
 #[test]
 fn graalvm_static_renders_primitive_functions_deterministically() {
     let first = render_graalvm(PRIMITIVE_FUNCTIONS);
@@ -4169,13 +4231,23 @@ fn graalvm_static_renders_primitive_functions_deterministically() {
         .expect("GraalVM static shim source")
         .contents();
     assert!(shim.contains("#include \"boltffi.h\""));
-    assert!(shim.contains(
-        "void boltffi_graalvm_demo_shim_boltffi_function_4demo8carriers(const uint8_t *args_ptr, uint8_t *out_ptr)"
+    // Arguments and plain results travel in registers, narrow integers widened.
+    assert!(
+        shim.contains(
+            "int32_t boltffi_graalvm_demo_shim_boltffi_function_4demo7enabled(int32_t __boltffi_a0)"
+        ),
+        "{shim}"
+    );
+    assert!(shim.contains("bool flag = (bool)(__boltffi_a0 != 0);"));
+    assert!(module.contains(
+        "static native int boltffi_graalvm_demo_shim_boltffi_function_4demo7enabled(int a0);"
     ));
-    assert!(shim.contains(
-        "void boltffi_graalvm_demo_shim_boltffi_function_4demo7enabled(const uint8_t *args_ptr, uint8_t *out_ptr)"
-    ));
-    assert!(shim.contains("bool flag = (bool)((args[0]) != 0);"));
+    for allocation in ["new long[", "PinnedObject __boltffiPin", "ArrayList"] {
+        assert!(
+            !native_method(module, "boltffi_function_4demo7enabled").contains(allocation),
+            "scalar calls must not allocate or pin"
+        );
+    }
     assert!(shim.contains("boltffi_function_4demo7enabled(flag)"));
 
     let header = first
@@ -4260,9 +4332,7 @@ fn graalvm_static_namespaces_generated_symbols_by_library() {
             .find(|file| file.path().as_path() == Path::new("graalvm/boltffi_graalvm.c"))
             .expect("GraalVM static shim source")
             .contents();
-        assert!(shim.contains(&format!(
-            "void {prefix}shim_boltffi_function_4demo7consume("
-        )));
+        assert!(shim.contains(&format!(" {prefix}shim_boltffi_function_4demo7consume(")));
         assert!(shim.contains(&format!("void {prefix}init(void *isolate)")));
         assert!(shim.contains(&format!(
             "extern void {prefix}entry_cb_ValueCallbackCallbacks_apply("
@@ -4427,12 +4497,49 @@ public final class CurrentIsolate {
 "#,
         ),
         (
-            "org/graalvm/nativeimage/c/type/CCharPointer.java",
-            r#"package org.graalvm.nativeimage.c.type;
-public interface CCharPointer {
+            "com/oracle/svm/core/annotate/TargetClass.java",
+            r#"package com.oracle.svm.core.annotate;
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target(ElementType.TYPE)
+public @interface TargetClass {
+    Class<?> value();
+}
+"#,
+        ),
+        (
+            "com/oracle/svm/core/annotate/Alias.java",
+            r#"package com.oracle.svm.core.annotate;
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target({ElementType.FIELD, ElementType.METHOD, ElementType.CONSTRUCTOR})
+public @interface Alias {}
+"#,
+        ),
+        (
+            "org/graalvm/word/PointerBase.java",
+            r#"package org.graalvm.word;
+public interface PointerBase {
     boolean isNull();
     long rawValue();
 }
+"#,
+        ),
+        (
+            "org/graalvm/word/Pointer.java",
+            r#"package org.graalvm.word;
+public interface Pointer extends PointerBase {
+    int readInt(int offset);
+    long readLong(int offset);
+    void writeLong(int offset, long value);
+    void writeByte(int offset, byte value);
+}
+"#,
+        ),
+        (
+            "org/graalvm/nativeimage/c/type/CCharPointer.java",
+            r#"package org.graalvm.nativeimage.c.type;
+public interface CCharPointer extends org.graalvm.word.PointerBase {}
 "#,
         ),
         (
@@ -4451,8 +4558,7 @@ public final class CTypeConversion {
             r#"package org.graalvm.word;
 public final class WordFactory {
     private WordFactory() {}
-    public static org.graalvm.nativeimage.c.type.CCharPointer nullPointer() { return null; }
-    public static org.graalvm.nativeimage.c.type.CCharPointer pointer(long value) { return null; }
+    public static <T extends PointerBase> T pointer(long value) { return null; }
 }
 "#,
         ),
@@ -4461,14 +4567,8 @@ public final class WordFactory {
             r#"package org.graalvm.nativeimage;
 public final class PinnedObject implements AutoCloseable {
     private PinnedObject() {}
-    public static PinnedObject create(boolean[] array) { return new PinnedObject(); }
-    public static PinnedObject create(byte[] array) { return new PinnedObject(); }
-    public static PinnedObject create(short[] array) { return new PinnedObject(); }
-    public static PinnedObject create(int[] array) { return new PinnedObject(); }
-    public static PinnedObject create(long[] array) { return new PinnedObject(); }
-    public static PinnedObject create(float[] array) { return new PinnedObject(); }
-    public static PinnedObject create(double[] array) { return new PinnedObject(); }
-    public org.graalvm.nativeimage.c.type.CCharPointer addressOfArrayElement(int index) { return null; }
+    public static PinnedObject create(Object value) { return new PinnedObject(); }
+    public <T extends org.graalvm.word.PointerBase> T addressOfArrayElement(int index) { return null; }
     public void close() {}
 }
 "#,
@@ -4478,8 +4578,8 @@ public final class PinnedObject implements AutoCloseable {
             r#"package org.graalvm.nativeimage;
 public final class UnmanagedMemory {
     private UnmanagedMemory() {}
-    public static org.graalvm.nativeimage.c.type.CCharPointer malloc(int bytes) { return null; }
-    public static void free(Object pointer) {}
+    public static <T extends org.graalvm.word.PointerBase> T malloc(int bytes) { return null; }
+    public static void free(org.graalvm.word.PointerBase pointer) {}
 }
 "#,
         ),
@@ -4517,35 +4617,39 @@ public final class UnmanagedMemory {
     let jvm_sources = write_sources(&jvm_output, &directory.join("jvm-src"));
     let static_sources = write_sources(&static_output, &directory.join("static-src"));
 
-    let compile = |classes: &Path, sources: &[PathBuf], classpath: Option<&Path>| -> bool {
-        let mut javac = Command::new("javac");
-        javac.args(["-encoding", "UTF-8"]);
-        if !compiler.configure_release(&mut javac, 8) {
-            return false;
-        }
-        if let Some(classpath) = classpath {
-            javac.arg("-cp").arg(classpath);
-        }
-        let output = javac
-            .arg("-d")
-            .arg(classes)
-            .args(sources)
-            .output()
-            .expect("javac should execute");
-        assert!(
-            output.status.success(),
-            "javac failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        true
-    };
-    if !compile(&jvm_classes, &jvm_sources, None) {
+    let compile =
+        |classes: &Path, sources: &[PathBuf], classpath: Option<&Path>, release| -> bool {
+            let mut javac = Command::new("javac");
+            javac.args(["-encoding", "UTF-8"]);
+            if !compiler.configure_release(&mut javac, release) {
+                return false;
+            }
+            if let Some(classpath) = classpath {
+                javac.arg("-cp").arg(classpath);
+            }
+            let output = javac
+                .arg("-d")
+                .arg(classes)
+                .args(sources)
+                .output()
+                .expect("javac should execute");
+            assert!(
+                output.status.success(),
+                "javac failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            true
+        };
+    // `boltffi pack` compiles the static variant with GraalVM's own javac, so its
+    // sources may use newer JDK methods than the minimum version of the bindings.
+    let stub_classes = stub_dir.join("stub-classes");
+    if !compile(&jvm_classes, &jvm_sources, None, 8)
+        || !compile(&stub_classes, &stub_paths, None, 9)
+        || !compile(&static_classes, &static_sources, Some(&stub_classes), 17)
+    {
         fs::remove_dir_all(&directory).expect("cleanup ABI directory");
         return;
     }
-    let stub_classes = stub_dir.join("stub-classes");
-    compile(&stub_classes, &stub_paths, None);
-    compile(&static_classes, &static_sources, Some(&stub_classes));
 
     let api = |classes: &Path| -> String {
         let output = Command::new("javap")

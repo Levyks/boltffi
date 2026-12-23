@@ -12,7 +12,7 @@ use boltffi_binding::{
 
 use crate::{
     core::{AuxChunk, Emitted, RenderContext, Result},
-    target::java::bridge::JavaBridge,
+    target::java::bridge::{BORROWED_RESULT_SUFFIX, JavaBridge},
     target::java::{
         JavaHost, JavaPackage, JavaVersion,
         admission::{FunctionShape, ReceiverSupport},
@@ -541,6 +541,7 @@ impl Call {
                     scope.version,
                     scope.context,
                     scope.package,
+                    scope.bridge.lends_results(),
                 )?,
             ),
         };
@@ -1329,7 +1330,31 @@ impl CallReturn {
         version: JavaVersion,
         context: &RenderContext<Native>,
         package: Option<&JavaPackage>,
+        lends_results: bool,
     ) -> Result<Vec<Statement>> {
+        // A lent buffer is decoded in place and handed back afterwards.
+        let borrow = |call: Expression, result: &Identifier, decode: Vec<Statement>| {
+            if lends_results {
+                vec![
+                    Statement::value(
+                        TypeName::named(TypeIdentifier::known("BoltFfiBuffer", version)),
+                        result.clone(),
+                        call.sibling_call(BORROWED_RESULT_SUFFIX),
+                    ),
+                    Statement::try_finally(
+                        decode,
+                        vec![Statement::expression(
+                            Expression::identifier(result.clone())
+                                .call(Identifier::known("close"), ArgumentList::default()),
+                        )],
+                    ),
+                ]
+            } else {
+                std::iter::once(Statement::value(Self::byte_array(), result.clone(), call))
+                    .chain(decode)
+                    .collect()
+            }
+        };
         match &self.conversion {
             ReturnConversion::Void => Ok(vec![Statement::expression(call)]),
             ReturnConversion::Direct => Ok(vec![Statement::return_value(call)]),
@@ -1353,18 +1378,36 @@ impl CallReturn {
                     codec_reader = codec_reader.package(package);
                 }
                 let decoded = codec.render_with(&mut codec_reader)?.into_expression();
-                Ok(vec![
-                    Statement::value(Self::byte_array(), result.clone(), call),
+                // A result that is just a string or byte array skips the reader,
+                // which would copy the whole buffer first.
+                let leaf = ["readString", "readBytes"]
+                    .into_iter()
+                    .map(Identifier::known)
+                    .find(|read| {
+                        lends_results
+                            && decoded
+                                == Expression::identifier(reader.clone())
+                                    .call(read.clone(), ArgumentList::default())
+                    });
+                if let Some(read) = leaf {
+                    let value =
+                        Expression::identifier(result.clone()).call(read, ArgumentList::default());
+                    return Ok(borrow(call, &result, vec![Statement::return_value(value)]));
+                }
+                let decode = vec![
                     Statement::value(
                         TypeName::named(TypeIdentifier::known("WireReader", version)),
                         reader,
                         Expression::construct(
                             TypeName::named(TypeIdentifier::known("WireReader", version)),
-                            [Expression::identifier(result)].into_iter().collect(),
+                            [Expression::identifier(result.clone())]
+                                .into_iter()
+                                .collect(),
                         ),
                     ),
                     Statement::return_value(decoded),
-                ])
+                ];
+                Ok(borrow(call, &result, decode))
             }
             ReturnConversion::ScalarOption(option) => {
                 let result = Identifier::known("__boltffi_result");
@@ -1375,12 +1418,10 @@ impl CallReturn {
             }
             ReturnConversion::DirectVector(vector) => {
                 let result = Identifier::known("__boltffi_result");
-                Ok(vec![
-                    Statement::value(Self::byte_array(), result.clone(), call),
-                    Statement::return_value(
-                        vector.returned_expression(Expression::identifier(result)),
-                    ),
-                ])
+                let decode = vec![Statement::return_value(
+                    vector.returned_expression(Expression::identifier(result.clone())),
+                )];
+                Ok(borrow(call, &result, decode))
             }
         }
     }

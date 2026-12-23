@@ -12,7 +12,9 @@ use crate::{
         RenderContext, RenderedDeclaration, Result, TextChunk,
     },
     target::java::bridge::{JavaBridge, JvmClassPath},
-    target::java::{JavaFile, JavaHost, JavaPackage, runtime::Loader, syntax::TypeIdentifier},
+    target::java::{
+        JavaFile, JavaHost, JavaPackage, codec::Runtime, runtime::Loader, syntax::TypeIdentifier,
+    },
 };
 
 use super::{Callback, Class, Closures, Enumeration, Record, ResultClass};
@@ -194,6 +196,7 @@ impl<'host, 'bridge, 'decl> Module<'host, 'bridge, 'decl> {
         let generated = crate::target::java::graalvm_codegen::render_static_java(
             library,
             self.bridge,
+            &crate::bridge::c::direct_record_sizes(self.context.bindings())?,
             host.java_version(),
         )?;
         let ensure_initialized = MemberSource::rendered(generated.ensure_initialized);
@@ -230,6 +233,7 @@ impl<'host, 'bridge, 'decl> Module<'host, 'bridge, 'decl> {
                 chunks.diagnostics.extend(diagnostics);
                 aux.into_iter().try_for_each(|aux| chunks.push_aux(aux))
             })?;
+        chunks.read_lent_results()?;
         let contents = GraalVmModuleTemplate {
             package: host.package(),
             file: host.file(),
@@ -326,6 +330,17 @@ impl ModuleChunks {
 
     fn forwards(&self) -> Vec<MemberSource> {
         self.forwards.iter().cloned().map(MemberSource).collect()
+    }
+
+    /// Swaps in the decoding runtimes that also read lent native buffers.
+    fn read_lent_results(&mut self) -> Result<()> {
+        for (id, text) in std::mem::take(&mut self.helpers) {
+            self.push_aux(Runtime::reading_lent_results(AuxChunk::Helper {
+                id,
+                text,
+            })?)?;
+        }
+        Ok(())
     }
 
     fn helpers(&self) -> Vec<MemberSource> {
