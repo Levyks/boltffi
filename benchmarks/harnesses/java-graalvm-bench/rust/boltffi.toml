@@ -1,0 +1,20 @@
+experimental = ["java.graalvm"]
+
+[package]
+name = "ffi_bench"
+
+[targets.java]
+# Sorts after com.oracle.svm, so alias collisions with GraalVM fail the build.
+package = "io.example.ffibench"
+module_name = "FfiBench"
+min_version = 17
+
+[targets.java.jvm]
+enabled = true
+output = "generated/jvm"
+host_targets = ["current"]
+
+[targets.java.graalvm]
+enabled = true
+output = "generated/graalvm"
+host_targets = ["current"]

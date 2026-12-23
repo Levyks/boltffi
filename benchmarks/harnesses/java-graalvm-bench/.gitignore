@@ -1,0 +1,4 @@
+/rust/generated/
+/rust/target/
+/rust/jni_glue.*
+/build/

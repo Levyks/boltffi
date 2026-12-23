@@ -1,0 +1,16 @@
+[package]
+name = "ffi_bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+boltffi = { path = "../../../../boltffi" }
+
+[profile.release]
+opt-level = 3
+
+[workspace]
